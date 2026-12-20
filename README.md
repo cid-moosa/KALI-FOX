@@ -19,7 +19,8 @@ The main goal of this automation is to install drivers that allow **monitor mode
 - Blacklists incompatible stock drivers (`r8188eu` & `rtl8xxxu`)
 - Auto-repairs build warnings and API mismatches on modern Kali kernels (6.8+ / 7.0+)
 - Deletes temporary build files (`/usr/src/rtl8188eus`, `/tmp/rtl8188eus`, `/tmp/8188eu`) on success while **preserving the `KALI-FOX` folder**
-- Automatically enters **Health Check Mode** when the custom `8188eu` driver is already installed (10 deep checks + auto-heal + verification re-scan)
+- Automatically enters **Health Check Mode** when the custom `8188eu` driver is already installed (12 deep checks + auto-heal + verification re-scan)
+- Includes `--diagnose` read-only check for `lsusb`-connected adapters with missing `wlan0` (USB ID, firmware, Secure Boot, `blacklist 8188eu`, DKMS, and `dmesg`)
 - Includes `--fix-monitor` tool to automatically configure Monitor Mode & Wifite
 - Automatically reboots the system upon successful installation in interactive TTY mode (10s countdown; press `Ctrl+C` to cancel)
 
@@ -79,6 +80,7 @@ sudo wifite -i wlan0 --kill
 | Flag | Description |
 |------|-------------|
 | `--fix-monitor`, `-m` | Configure Monitor Mode automatically and show Wifite troubleshooting tips |
+| `--diagnose` | Read-only check when `lsusb` sees the adapter but `iwconfig` shows no `wlan0` |
 | `--force-install` | Skip Health Check Mode and run a fresh driver installation |
 | `--no-update` | Skip the automatic fast-forward self-update check |
 | `--fast` | Scale finite animation delays by `0.35x` for snappier runs |

@@ -60,13 +60,15 @@ except ImportError:
 # ── CLI flags & Runtime state ─────────────────────────────────────────────────
 FAST_MODE = "--fast" in sys.argv
 PREVIEW_MODE = "--preview-animations" in sys.argv
+DIAGNOSE_MODE = "--diagnose" in sys.argv
 _preserve_build_dir = False
+_blacklist_updated = False
 
 
 def _bootstrap_rich() -> None:
-    """Auto-install 'rich' on first CLI run (never runs on import or preview mode)."""
+    """Auto-install 'rich' on first CLI run (never runs on import, preview, or diagnose)."""
     global RICH_AVAILABLE
-    if RICH_AVAILABLE or PREVIEW_MODE or os.environ.get("RICH_AUTO_INSTALL_ATTEMPTED"):
+    if RICH_AVAILABLE or PREVIEW_MODE or DIAGNOSE_MODE or os.environ.get("RICH_AUTO_INSTALL_ATTEMPTED"):
         return
 
     print("\n  [KALI-FOX] 'rich' library is missing. Installing it automatically for the best UI experience...")
@@ -107,10 +109,33 @@ REQUIRED_PACKAGES = [
     "dkms",
     "git",
     "wget",
+    "kmod",
+    "usbutils",
+    "rfkill",
+    "iw",
+    "iproute2",
+    "firmware-realtek",
     "aircrack-ng",
     "wifite",
     "realtek-rtl8188eus-dkms",
 ]
+SUPPORTED_USB_IDS = {
+    "2357:010c": "TP-Link TL-WN722N V2/V3/V4 (RTL8188EUS)",
+    "0bda:8179": "Realtek RTL8188EUS",
+    "0bda:0179": "Realtek RTL8188ETV",
+}
+OTHER_CHIPSET_USB_IDS = {
+    "0cf3:9271": "TP-Link TL-WN722N V1 (Atheros AR9271 — use ath9k_htc + firmware-atheros, NOT 8188eu)",
+    "0bda:f179": "Realtek RTL8188FTV (requires rtl8188fu driver, NOT 8188eu)",
+    "0bda:818b": "Realtek RTL8192EU (requires 8192eu driver, NOT 8188eu)",
+    "2357:010d": "TP-Link Realtek AC adapter (requires rtw88 / 88xxau, NOT 8188eu)",
+    "2357:0120": "TP-Link Archer Realtek AC adapter (requires 88xxau / 88x2bu, NOT 8188eu)",
+    "0bda:b812": "Realtek RTL8812BU/8822BU (requires rtw88 / 88x2bu, NOT 8188eu)",
+}
+FIRMWARE_PATTERNS = (
+    "/lib/firmware/rtlwifi/rtl8188eufw.bin",
+    "/lib/firmware/rtlwifi/rtl8188eufw*.bin",
+)
 TOTAL_STEPS = 6
 FRAC_BLOCKS = ("", "▏", "▎", "▍", "▌", "▋", "▊", "▉")
 KO_SUFFIXES = (".ko", ".ko.xz", ".ko.zst", ".ko.gz")
@@ -1285,7 +1310,7 @@ def _ensure_blacklist_entries(modules: tuple[str, ...] = BLACKLIST_MODULES) -> l
     return to_add
 
 
-def _detect_wireless_interfaces() -> list[str]:
+def _detect_wireless_interfaces(*, include_fallback: bool = True) -> list[str]:
     """Detect wireless interfaces via iw, iwconfig, or /sys/class/net."""
     ifaces: list[str] = []
     try:
@@ -1306,7 +1331,229 @@ def _detect_wireless_interfaces() -> list[str]:
                     ifaces.append(entry)
     except OSError:
         pass
-    return ifaces or ["wlan0"]
+    if ifaces:
+        return list(dict.fromkeys(ifaces))
+    return ["wlan0"] if include_fallback else []
+
+
+def _detect_usb_adapters() -> list[tuple[str, str, str]]:
+    """Inspect lsusb for TP-Link / Realtek Wi-Fi adapters.
+
+    Returns list of (vid_pid, description, kind) where kind is
+    'supported', 'other_known', or 'realtek_or_tplink'.
+    """
+    if not shutil.which("lsusb"):
+        return []
+    r = run_cmd(["lsusb"])
+    if r.returncode != 0:
+        return []
+    found: list[tuple[str, str, str]] = []
+    for line in (r.stdout or "").splitlines():
+        m = re.search(r"\bID\s+([0-9a-fA-F]{4}:[0-9a-fA-F]{4})\s*(.*)", line)
+        if not m:
+            continue
+        vid_pid = m.group(1).lower()
+        desc = m.group(2).strip()
+        if vid_pid in SUPPORTED_USB_IDS:
+            found.append((vid_pid, desc or SUPPORTED_USB_IDS[vid_pid], "supported"))
+        elif vid_pid in OTHER_CHIPSET_USB_IDS:
+            found.append((vid_pid, OTHER_CHIPSET_USB_IDS[vid_pid], "other_known"))
+        elif vid_pid.startswith(("0bda:", "2357:")):
+            found.append((vid_pid, desc or "Unknown Realtek/TP-Link USB device", "realtek_or_tplink"))
+    return found
+
+
+def _find_module_blacklist_files(
+    module_name: str = "8188eu",
+    modprobe_dir: str = "/etc/modprobe.d",
+) -> list[str]:
+    """Return /etc/modprobe.d/*.conf files that blacklist or disable module_name."""
+    hits: list[str] = []
+    if not os.path.isdir(modprobe_dir):
+        return hits
+    try:
+        entries = sorted(os.listdir(modprobe_dir))
+    except OSError:
+        return hits
+    for fname in entries:
+        if not fname.endswith(".conf"):
+            continue
+        fpath = os.path.join(modprobe_dir, fname)
+        try:
+            with open(fpath, "r", encoding="utf-8", errors="ignore") as fh:
+                content = fh.read()
+        except OSError:
+            continue
+        blocked = _blacklist_entry_present(content, module_name)
+        if not blocked:
+            for raw_line in content.splitlines():
+                stripped = raw_line.split("#", 1)[0].strip()
+                parts = stripped.split()
+                if (
+                    len(parts) >= 3
+                    and parts[0] == "install"
+                    and parts[1] == module_name
+                    and parts[2] in ("/bin/false", "/bin/true", "false", "true")
+                ):
+                    blocked = True
+                    break
+        if blocked:
+            hits.append(fpath)
+    return hits
+
+
+def _find_firmware_files() -> list[str]:
+    """Locate Realtek RTL8188EU firmware blobs under /lib/firmware."""
+    hits: list[str] = []
+    for pattern in FIRMWARE_PATTERNS:
+        hits.extend(glob.glob(pattern))
+    return sorted(set(hits))
+
+
+def _is_secure_boot_enabled() -> bool:
+    """Return True when mokutil reports UEFI Secure Boot is enabled."""
+    if not shutil.which("mokutil"):
+        return False
+    r = run_cmd(["mokutil", "--sb-state"])
+    text = f"{r.stdout or ''} {r.stderr or ''}".lower()
+    return "secureboot enabled" in text
+
+
+def _classify_modprobe_error(stderr: str) -> str:
+    """Classify modprobe/insmod failure cause from stderr text."""
+    msg = (stderr or "").lower()
+    if "key was rejected" in msg or "required key not available" in msg:
+        return "secure_boot"
+    if "exec format error" in msg or "unknown symbol" in msg or "disagrees about version" in msg:
+        return "kernel_mismatch"
+    if "not found" in msg or "no such file" in msg:
+        return "module_missing"
+    if "operation not permitted" in msg:
+        return "permission_or_sb"
+    return "unknown"
+
+
+def _collect_dmesg_wifi_lines(limit: int = 8) -> list[str]:
+    """Return recent kernel log lines relevant to RTL8188EU/USB binding."""
+    if not shutil.which("dmesg"):
+        return []
+    r = run_cmd(["dmesg"])
+    if r.returncode != 0:
+        return []
+    pat = re.compile(r"(8188eu|r8188eu|rtl8188|rtl8xxxu|rtlwifi|firmware.*8188|2357:010c|0bda:8179|0bda:0179)", re.IGNORECASE)
+    matches = [line.strip() for line in (r.stdout or "").splitlines() if pat.search(line)]
+    return matches[-limit:]
+
+
+def _try_usb_driver_bind(supported_ids: list[str]) -> bool:
+    """Attempt to bind supported USB VID:PIDs via sysfs new_id when 8188eu is loaded."""
+    if not supported_ids:
+        return False
+    driver_candidates = (
+        "/sys/bus/usb/drivers/rtl8188eu/new_id",
+        "/sys/bus/usb/drivers/rtl8188eus/new_id",
+        "/sys/bus/usb/drivers/8188eu/new_id",
+    )
+    bound_any = False
+    for new_id_path in driver_candidates:
+        if not os.path.exists(new_id_path):
+            continue
+        for vid_pid in supported_ids:
+            if ":" not in vid_pid:
+                continue
+            vid, pid = vid_pid.split(":", 1)
+            try:
+                with open(new_id_path, "w", encoding="utf-8") as fh:
+                    fh.write(f"{vid} {pid}\n")
+                bound_any = True
+            except OSError:
+                continue
+    return bound_any
+
+
+def _print_adapter_diagnostics() -> None:
+    """Print actionable diagnostics for lsusb-connected adapters with missing wlan*."""
+    kernel = get_kernel_release()
+    adapters = _detect_usb_adapters()
+    ifaces = _detect_wireless_interfaces(include_fallback=False)
+    ko_files = _find_custom_ko_files(kernel)
+    lsmod_out = run_cmd(["lsmod"]).stdout or ""
+    loaded_8188 = _is_module_loaded("8188eu", lsmod_out)
+    loaded_conflicts = [m for m in BLACKLIST_MODULES if _is_module_loaded(m, lsmod_out)]
+    bl_8188 = _find_module_blacklist_files("8188eu")
+    fw_files = _find_firmware_files()
+    sb_on = _is_secure_boot_enabled()
+    headers_ok = os.path.isdir(f"/usr/src/linux-headers-{kernel}") or os.path.isdir(f"/lib/modules/{kernel}/build")
+    dmesg_lines = _collect_dmesg_wifi_lines(6)
+
+    lines = [
+        f"Running kernel:        {kernel}",
+        f"Kernel headers/build:  {'present' if headers_ok else 'MISSING (run: sudo apt full-upgrade && sudo reboot)'}",
+        f"Wireless interfaces:   {', '.join(ifaces) if ifaces else 'NONE'}",
+        f"8188eu.ko files:       {', '.join(ko_files) if ko_files else 'NONE'}",
+        f"8188eu loaded:         {'yes' if loaded_8188 else 'NO'}",
+        f"Conflicting loaded:    {', '.join(loaded_conflicts) if loaded_conflicts else 'none'}",
+        f"blacklist 8188eu in:   {', '.join(bl_8188) if bl_8188 else 'none'}",
+        f"RTL8188EU firmware:    {fw_files[0] if fw_files else 'MISSING (install firmware-realtek)'}",
+        f"UEFI Secure Boot:      {'ENABLED (blocks unsigned 8188eu.ko!)' if sb_on else 'disabled/unknown'}",
+    ]
+    if adapters:
+        lines.append("USB Wi-Fi adapters:")
+        for vid_pid, desc, kind in adapters:
+            tag = "OK" if kind == "supported" else ("WRONG CHIPSET" if kind == "other_known" else "CHECK ID")
+            lines.append(f"  • {vid_pid} [{tag}] — {desc}")
+    else:
+        lines.append("USB Wi-Fi adapters:    NONE detected via lsusb (check USB port / VM passthrough)")
+
+    if shutil.which("dkms"):
+        dkms_out = (run_cmd(["dkms", "status"]).stdout or "").strip()
+        lines.append(f"DKMS status:           {dkms_out or 'empty'}")
+
+    if dmesg_lines:
+        lines.append("Recent dmesg matches:")
+        for dl in dmesg_lines:
+            lines.append(f"  {dl}")
+
+    if isinstance(ui, RichPrinter):
+        ui.panel(
+            _esc("\n".join(lines)),
+            title="[bold bright_yellow] 🩺 Adapter & Driver Diagnostics [/bold bright_yellow]",
+            border_style="bright_yellow",
+            padding=(1, 2),
+        )
+    else:
+        ui.panel("\n".join(lines), title="Adapter & Driver Diagnostics")
+
+    # Targeted fix advice
+    if bl_8188:
+        ui.warn(f"Your custom driver '8188eu' is blocked by: {', '.join(bl_8188)}")
+        ui.info("Remove or comment out the 'blacklist 8188eu' / 'install 8188eu' line, then run: sudo modprobe 8188eu")
+    if sb_on:
+        ui.warn("UEFI Secure Boot is ENABLED — Linux rejects unsigned out-of-tree 8188eu.ko modules.")
+        ui.info("Disable Secure Boot in BIOS/UEFI (or enroll a MOK key for DKMS), then reboot.")
+    for vid_pid, desc, kind in adapters:
+        if kind == "other_known":
+            ui.warn(f"Detected {vid_pid}: {desc}")
+        elif kind == "realtek_or_tplink":
+            ui.warn(f"Detected {vid_pid} ({desc}) — this ID is not in the standard RTL8188EUS list (2357:010c / 0bda:8179 / 0bda:0179).")
+    if not headers_ok:
+        ui.warn("Matching kernel headers are missing — driver cannot compile for this kernel.")
+        ui.info("Run: sudo apt update && sudo apt full-upgrade -y && sudo reboot — then re-run KALI-FOX.")
+    if not ko_files:
+        ui.info("No compiled 8188eu.ko found. Re-run: sudo python3 install_rtl8188eus.py --force-install")
+    elif not loaded_8188 and not bl_8188 and not sb_on:
+        ui.info("Module file exists but is not loaded. Run: sudo depmod -a && sudo modprobe 8188eu")
+    if not adapters:
+        ui.info("If using VMware/VirtualBox, attach the TL-WN722N to the Kali VM (Removable Devices -> Connect).")
+    elif not ifaces and loaded_8188:
+        ui.info("8188eu is loaded, yet no wlan* interface appeared — try unplugging/replugging the USB adapter or rebooting.")
+
+
+def run_diagnose() -> None:
+    """Read-only diagnostic mode for troubleshooting missing wlan* interfaces."""
+    ui.header("KALI-FOX")
+    ui.rule("Read-Only Adapter & Driver Diagnostics")
+    _print_adapter_diagnostics()
 
 
 def cleanup_clone_dir() -> None:
@@ -1389,6 +1636,11 @@ def step_install_dependencies() -> str:
             if any(p in failed_pkgs for p in ["build-essential", "git"]):
                 ui.error("Critical packages missing — cannot continue")
                 return "failed"
+            if f"linux-headers-{kernel}" in failed_pkgs and not os.path.isdir(f"/lib/modules/{kernel}/build"):
+                ui.warn(
+                    f"linux-headers-{kernel} could not be installed — your running kernel may be outdated. "
+                    "Run 'sudo apt full-upgrade && sudo reboot' if compilation fails."
+                )
             ui.repair(f"Installed {len(packages) - len(failed_pkgs)}/{len(packages)} packages")
             return "repaired"
         else:
@@ -1409,7 +1661,9 @@ def step_unload_module() -> str:
 
     for mod in conflicting_modules:
         with SpinnerContext(f"Removing kernel module {mod}", spinner="toggle"):
-            result = run_cmd(["rmmod", mod])
+            result = run_cmd(["modprobe", "-r", mod])
+            if result.returncode != 0:
+                result = run_cmd(["rmmod", mod])
 
         if result.returncode == 0:
             ui.success(f"Module {mod} unloaded")
@@ -1433,6 +1687,7 @@ def step_unload_module() -> str:
 
 def step_blacklist() -> str:
     """Returns 'success', 'repaired', or 'failed'."""
+    global _blacklist_updated
     ui.phase(3, "Blacklisting conflicting drivers")
     ui.step_header("Step 3 · Blacklisting r8188eu & rtl8xxxu")
 
@@ -1441,6 +1696,7 @@ def step_blacklist() -> str:
         if not added:
             ui.info("r8188eu and rtl8xxxu are already blacklisted — skipping")
             return "success"
+        _blacklist_updated = True
         ui.success(f"Wrote {len(added)} blacklist rule(s) → {BLACKLIST_FILE}")
         return "success"
     except OSError as exc:
@@ -1560,7 +1816,7 @@ def _copy_headers_to_all_subdirs() -> None:
 
 
 def _patch_makefile_includes() -> None:
-    """Patch Makefile and create Kbuild with ccflags-y and subdir-ccflags-y for modern Kbuild."""
+    """Patch Makefile idempotently with include flags without creating a hijacking Kbuild file."""
     include_dir = os.path.join(CLONE_DIR, "include")
     makefile_path = os.path.join(CLONE_DIR, "Makefile")
     kbuild_path = os.path.join(CLONE_DIR, "Kbuild")
@@ -1575,6 +1831,30 @@ def _patch_makefile_includes() -> None:
         f"USER_EXTRA_CFLAGS += -I{include_dir} -I{CLONE_DIR} -I$(M)/include -I$(src)/include -I$(src)/../include",
     ]
 
+    # Remove stale Kbuild files created by older KALI-FOX versions: in Linux Kbuild,
+    # a Kbuild file without obj-m/include overrides Makefile and compiles zero modules.
+    if os.path.isfile(kbuild_path):
+        try:
+            with open(kbuild_path, "r", encoding="utf-8", errors="ignore") as fh:
+                kb_text = fh.read()
+            kb_lines = [
+                ln.strip()
+                for ln in kb_text.splitlines()
+                if ln.strip() and not ln.strip().startswith("#")
+            ]
+            has_targets = any(
+                ln.startswith(("obj-", "include ", "-include "))
+                for ln in kb_lines
+            )
+            only_flag_lines = bool(kb_lines) and all(
+                ln.startswith(("ccflags-y", "subdir-ccflags-y", "EXTRA_CFLAGS", "USER_EXTRA_CFLAGS"))
+                for ln in kb_lines
+            )
+            if not has_targets and only_flag_lines:
+                os.remove(kbuild_path)
+        except OSError:
+            pass
+
     if os.path.isfile(makefile_path):
         with open(makefile_path, "r", encoding="utf-8", errors="ignore") as fh:
             makefile_text = fh.read()
@@ -1586,10 +1866,6 @@ def _patch_makefile_includes() -> None:
                 fh.write(f"{prefix}\n# -- KALI-FOX patch: ccflags-y & subdir-ccflags-y --\n")
                 for line in missing_lines:
                     fh.write(f"{line}\n")
-
-    # Create explicit Kbuild file to ensure subdirectories inherit flags in Kbuild
-    with open(kbuild_path, "w", encoding="utf-8") as fh:
-        fh.write("\n".join(patch_lines) + "\n")
 
 
 def _apply_kernel_7_patches() -> None:
@@ -1638,13 +1914,45 @@ def _try_compile(extra_flags: list[str] | None = None) -> subprocess.CompletedPr
     return run_cmd(cmd, cwd=CLONE_DIR)
 
 
+def _find_built_ko_in_clone() -> list[str]:
+    """Return compiled 8188eu/rtl8188eu .ko files inside CLONE_DIR."""
+    ko_files: list[str] = []
+    if not os.path.isdir(CLONE_DIR):
+        return ko_files
+    for root, _, files in os.walk(CLONE_DIR):
+        for f in files:
+            if f.endswith(KO_SUFFIXES) and not f.startswith("r8188eu."):
+                ko_files.append(os.path.join(root, f))
+    return ko_files
+
+
 def step_compile(*, emit_phase: bool = True) -> str:
-    """Returns 'success', 'repaired', or 'failed'. Tries multiple repo sources and build strategies."""
+    """Returns 'success', 'repaired', or 'failed'. Tries Kali DKMS and source build strategies."""
     global _preserve_build_dir
     if emit_phase:
         ui.phase(5, "Compiling & installing driver")
     ui.step_header("Step 5 · Compiling & installing driver")
     ui.fox("working")
+
+    kernel = get_kernel_release()
+
+    # ── Strategy 0: Reuse Kali's official realtek-rtl8188eus-dkms if valid for running kernel ──
+    if "--force-install" not in sys.argv and shutil.which("dkms"):
+        existing_ko = _find_custom_ko_files(kernel)
+        if existing_ko:
+            ui.success(f"Valid 8188eu module already installed for kernel {kernel}: {existing_ko[0]}")
+            run_cmd(["depmod", "-a"])
+            return "success"
+        dkms_check = run_cmd(["dkms", "status"])
+        if any(_dkms_line_matches(ln) for ln in (dkms_check.stdout or "").splitlines()):
+            ui.info(f"Strategy 0: Building registered DKMS module for kernel {kernel}")
+            with SpinnerContext(f"Running dkms autoinstall -k {kernel}", spinner="bouncingBall"):
+                res_auto = run_cmd(["dkms", "autoinstall", "-k", kernel])
+            if res_auto.returncode == 0 and _find_custom_ko_files(kernel):
+                ui.success(f"DKMS built 8188eu module for kernel {kernel} (Strategy 0)")
+                run_cmd(["depmod", "-a"])
+                return "success"
+            ui.warn("Strategy 0 (DKMS autoinstall) did not produce 8188eu.ko — compiling from source")
 
     for idx, repo_url in enumerate(REPO_URLS):
         repo_name = f"{repo_url.split('/')[-2]}/{repo_url.split('/')[-1]}"
@@ -1656,7 +1964,7 @@ def step_compile(*, emit_phase: bool = True) -> str:
 
         include_dir = os.path.join(CLONE_DIR, "include")
 
-        # ── Pre-patch: Copy headers directly + patch Makefile & Linux 7.0 APIs ──
+        # ── Pre-patch: Copy headers directly + patch Makefile (no hijacking Kbuild) & Linux 7.0 APIs ──
         _copy_headers_to_all_subdirs()
         _patch_makefile_includes()
         _apply_kernel_7_patches()
@@ -1669,21 +1977,26 @@ def step_compile(*, emit_phase: bool = True) -> str:
                 os.chmod(dkms_script, 0o755)
                 res_dkms = run_cmd(["./dkms-install.sh"], cwd=CLONE_DIR)
             if res_dkms.returncode == 0:
-                ui.success(f"DKMS installation succeeded with {repo_name} (Strategy 1)")
                 run_cmd(["depmod", "-a"])
-                return "success" if idx == 0 else "repaired"
-            ui.warn(f"Strategy 1 (dkms-install.sh) failed for {repo_name} — trying Strategy 2")
+                if _find_custom_ko_files(kernel):
+                    ui.success(f"DKMS installation succeeded with {repo_name} (Strategy 1)")
+                    return "success" if idx == 0 else "repaired"
+                ui.warn(f"Strategy 1 exited 0 but no 8188eu.ko found for kernel {kernel} — trying Strategy 2")
+            else:
+                ui.warn(f"Strategy 1 (dkms-install.sh) failed for {repo_name} — trying Strategy 2")
 
         # ── Strategy 2: make with absolute include flags ──
         ui.info(f"Strategy 2: Compile [{repo_name}] with absolute include flags")
         with SpinnerContext("Running make with absolute include paths", spinner="bouncingBall"):
             result = _try_compile()
 
-        if result.returncode == 0:
+        if result.returncode == 0 and _find_built_ko_in_clone():
             ui.success(f"Compilation succeeded with {repo_name} (Strategy 2)")
             inst_res = _do_make_install("success" if idx == 0 else "repaired")
             if inst_res in ("success", "repaired"):
                 return inst_res
+        elif result.returncode == 0:
+            ui.warn(f"Strategy 2 exited 0 but produced no .ko module — trying Strategy 3")
 
         # ── Strategy 3: make clean + retry with CFLAGS_MODULE ──
         ui.warn(f"Strategy 2 failed for {repo_name} — trying Strategy 3 (CFLAGS_MODULE)")
@@ -1698,11 +2011,13 @@ def step_compile(*, emit_phase: bool = True) -> str:
         with SpinnerContext("Recompiling with CFLAGS_MODULE", spinner="bouncingBall"):
             result = _try_compile([f"CFLAGS_MODULE=-I{include_dir} -I{CLONE_DIR}/core"])
 
-        if result.returncode == 0:
+        if result.returncode == 0 and _find_built_ko_in_clone():
             ui.repair(f"Compilation succeeded with {repo_name} (Strategy 3 — CFLAGS_MODULE)")
             inst_res = _do_make_install("repaired")
             if inst_res in ("success", "repaired"):
                 return inst_res
+        elif result.returncode == 0:
+            ui.warn(f"Strategy 3 exited 0 but produced no .ko module — trying Strategy 4")
 
         # ── Strategy 4: make dkms-install ──
         ui.warn(f"Strategy 3 failed for {repo_name} — trying Strategy 4 (make dkms-install)")
@@ -1715,9 +2030,11 @@ def step_compile(*, emit_phase: bool = True) -> str:
             result = run_cmd(["make", "dkms-install"], cwd=CLONE_DIR)
 
         if result.returncode == 0:
-            ui.repair(f"DKMS installation succeeded with {repo_name} (Strategy 4)")
             run_cmd(["depmod", "-a"])
-            return "repaired"
+            if _find_custom_ko_files(kernel):
+                ui.repair(f"DKMS installation succeeded with {repo_name} (Strategy 4)")
+                return "repaired"
+            ui.warn(f"Strategy 4 exited 0 but no 8188eu.ko found for kernel {kernel}")
 
     _preserve_build_dir = True
     ui.error("All driver repositories and compilation strategies failed")
@@ -1726,31 +2043,23 @@ def step_compile(*, emit_phase: bool = True) -> str:
 
 def _do_make_install(status: str = "success") -> str:
     """Run make install, with automatic file copy fallback for any compiled .ko module."""
+    kernel = get_kernel_release()
     with SpinnerContext("Running make install", spinner="arrow3"):
         result = run_cmd(["make", "install"], cwd=CLONE_DIR)
 
-    if result.returncode == 0:
+    if result.returncode == 0 and _find_custom_ko_files(kernel):
+        run_cmd(["depmod", "-a"])
         ui.success("Driver installed into kernel modules tree")
         return status
 
-    ui.warn("make install failed — attempting auto-repair file copy")
+    ui.warn("make install did not place 8188eu.ko — attempting auto-repair file copy")
     ui.dna_helix("Locating compiled kernel module file (.ko)")
 
-    ko_files: list[str] = []
-    for root, _, files in os.walk(CLONE_DIR):
-        for f in files:
-            if f.endswith(KO_SUFFIXES):
-                ko_files.append(os.path.join(root, f))
-
+    ko_files = _find_built_ko_in_clone()
     if not ko_files:
         ui.info("Running make modules explicitly to generate .ko file")
         run_cmd(["make", "modules"], cwd=CLONE_DIR)
-        for root, _, files in os.walk(CLONE_DIR):
-            for f in files:
-                if f.endswith(KO_SUFFIXES):
-                    ko_files.append(os.path.join(root, f))
-
-    kernel = get_kernel_release()
+        ko_files = _find_built_ko_in_clone()
 
     if not ko_files:
         existing = _find_custom_ko_files(kernel)
@@ -1785,41 +2094,112 @@ def _do_make_install(status: str = "success") -> str:
 
 
 def step_load_module() -> str:
-    """Returns 'success', 'repaired', or 'failed'."""
+    """Load 8188eu, bind USB adapter, verify wireless interface, and report real failures."""
     ui.phase(6, "Loading new driver")
     ui.step_header("Step 6 · Loading new driver")
+
+    kernel = get_kernel_release()
+
+    # Check if an unrelated /etc/modprobe.d/*.conf blocks 8188eu itself
+    bl_8188 = _find_module_blacklist_files("8188eu")
+    if bl_8188:
+        ui.warn(f"Custom driver '8188eu' is blocked by: {', '.join(bl_8188)}")
+
+    # Ensure conflicting stock modules are unloaded right before loading 8188eu
+    lsmod_out = run_cmd(["lsmod"]).stdout or ""
+    for conflict in BLACKLIST_MODULES:
+        if _is_module_loaded(conflict, lsmod_out):
+            run_cmd(["modprobe", "-r", conflict])
+            run_cmd(["rmmod", conflict])
+
+    # Refresh initramfs when blacklist changed so stock drivers don't race on reboot
+    if _blacklist_updated and shutil.which("update-initramfs"):
+        with SpinnerContext("Updating initramfs blacklist rules", spinner="simpleDots"):
+            run_cmd(["update-initramfs", "-u"])
 
     with SpinnerContext("Running depmod -a", spinner="simpleDots"):
         run_cmd(["depmod", "-a"])
 
+    repaired = False
+    loaded = False
     with SpinnerContext("Loading 8188eu module", spinner="toggle2"):
         result = run_cmd(["modprobe", "8188eu"])
 
     if result.returncode == 0:
-        ui.success("Module 8188eu loaded — adapter should be active")
-        return "success"
+        loaded = True
+        ui.success("Module 8188eu loaded")
+    else:
+        err_kind = _classify_modprobe_error(result.stderr or "")
+        stderr_txt = (result.stderr or "").strip()
+        ui.warn(f"modprobe 8188eu failed ({err_kind}){f': {stderr_txt}' if stderr_txt else ''}")
 
-    # ── Repair: try insmod directly ──
-    ui.warn("modprobe failed — trying insmod directly")
-    ui.dna_helix("Searching for compiled module file")
+        if err_kind == "secure_boot" or _is_secure_boot_enabled():
+            ui.error("UEFI Secure Boot is blocking the unsigned 8188eu kernel module.")
+            _print_adapter_diagnostics()
+            return "failed"
 
-    # Find the .ko file across the full module tree (including updates/dkms) and CLONE_DIR
-    clone_candidates = [
-        p for suffix in KO_SUFFIXES
-        for p in glob.glob(os.path.join(CLONE_DIR, f"8188eu{suffix}"))
-    ]
-    ko_candidates = list(dict.fromkeys(_find_custom_ko_files(get_kernel_release()) + clone_candidates))
-    ko_candidates.sort(key=lambda p: (0 if p.endswith(".ko") else 1, p))
+        if err_kind == "kernel_mismatch" and shutil.which("dkms"):
+            ui.dna_helix("Rebuilding DKMS module for running kernel")
+            run_cmd(["dkms", "autoinstall", "-k", kernel])
+            run_cmd(["depmod", "-a"])
+            retry = run_cmd(["modprobe", "8188eu"])
+            if retry.returncode == 0:
+                loaded = True
+                repaired = True
+                ui.repair("Module 8188eu loaded after DKMS rebuild")
 
-    for ko_file in ko_candidates:
-        ui.info(f"Trying insmod {ko_file}")
-        result = run_cmd(["insmod", ko_file])
-        if result.returncode == 0:
-            ui.repair("Module loaded via insmod")
-            return "repaired"
+        if not loaded:
+            # ── Repair: try insmod directly ──
+            ui.dna_helix("Searching for compiled module file")
+            clone_candidates = [
+                p for suffix in KO_SUFFIXES
+                for p in glob.glob(os.path.join(CLONE_DIR, f"8188eu{suffix}"))
+            ]
+            ko_candidates = list(dict.fromkeys(_find_custom_ko_files(kernel) + clone_candidates))
+            ko_candidates.sort(key=lambda p: (0 if p.endswith(".ko") else 1, p))
 
-    ui.warn("Could not load module now — a reboot should activate it")
-    return "repaired"  # not fatal; reboot will fix it
+            for ko_file in ko_candidates:
+                ui.info(f"Trying insmod {ko_file}")
+                ins = run_cmd(["insmod", ko_file])
+                if ins.returncode == 0:
+                    loaded = True
+                    repaired = True
+                    ui.repair("Module loaded via insmod")
+                    break
+                if _classify_modprobe_error(ins.stderr or "") == "secure_boot":
+                    ui.error("UEFI Secure Boot rejected the unsigned 8188eu kernel module.")
+                    _print_adapter_diagnostics()
+                    return "failed"
+
+    if not loaded:
+        ui.error("Failed to load 8188eu kernel module — wireless interface cannot appear.")
+        _print_adapter_diagnostics()
+        return "failed"
+
+    # Unblock radio & nudge udev to bind already-plugged USB adapters
+    if shutil.which("rfkill"):
+        run_cmd(["rfkill", "unblock", "wifi"])
+    if shutil.which("udevadm"):
+        run_cmd(["udevadm", "trigger", "--subsystem-match=usb"])
+        run_cmd(["udevadm", "settle", "--timeout=5"])
+
+    ifaces = _detect_wireless_interfaces(include_fallback=False)
+    if not ifaces:
+        adapters = _detect_usb_adapters()
+        supported_ids = [vid for vid, _, kind in adapters if kind == "supported"]
+        if supported_ids and _try_usb_driver_bind(supported_ids):
+            time.sleep(1.0)
+            ifaces = _detect_wireless_interfaces(include_fallback=False)
+            if ifaces:
+                repaired = True
+
+    if ifaces:
+        ui.success(f"Wireless interface active: {', '.join(ifaces)}")
+        return "repaired" if repaired else "success"
+
+    ui.warn("8188eu is loaded, but no wireless interface (wlan*) appeared yet.")
+    _print_adapter_diagnostics()
+    return "repaired"
 
 
 def print_wifite_diagnostic_guide(iface: str | None = None) -> None:
@@ -2152,12 +2532,31 @@ def _hc_check_depmod() -> tuple[str, bool, str]:
     return ("Module dependency index (depmod)", result.returncode == 0, "depmod -a")
 
 
+def _hc_check_driver_not_blacklisted() -> tuple[str, bool, str]:
+    """Ensure no /etc/modprobe.d/*.conf file blacklists or disables 8188eu itself."""
+    hits = _find_module_blacklist_files("8188eu")
+    if hits:
+        return ("Custom driver 8188eu not blocked", False, ", ".join(hits))
+    return ("Custom driver 8188eu not blocked", True, "clear")
+
+
+def _hc_check_firmware() -> tuple[str, bool, str]:
+    """Check if Realtek RTL8188EU firmware binary is present."""
+    fw = _find_firmware_files()
+    if fw:
+        return ("Realtek firmware (rtl8188eufw.bin)", True, fw[0])
+    return ("Realtek firmware (rtl8188eufw.bin)", False, "missing firmware-realtek")
+
+
 def _hc_check_interface() -> tuple[str, bool, str]:
     """Check if a wireless interface exists."""
-    if os.path.exists("/sys/class/net"):
-        for entry in os.listdir("/sys/class/net"):
-            if os.path.exists(f"/sys/class/net/{entry}/wireless") or entry.startswith("wlan"):
-                return ("Wireless interface detected", True, entry)
+    ifaces = _detect_wireless_interfaces(include_fallback=False)
+    if ifaces:
+        return ("Wireless interface detected", True, ", ".join(ifaces))
+    adapters = _detect_usb_adapters()
+    if adapters:
+        vid_pid, _, kind = adapters[0]
+        return ("Wireless interface detected", False, f"USB {vid_pid} ({kind}) has no wlan*")
     return ("Wireless interface detected", False, "/sys/class/net/wlan*")
 
 
@@ -2238,13 +2637,38 @@ def _heal_issue(check_name: str, detail: str) -> bool:  # noqa: ARG001
         r = run_cmd(["depmod", "-a"])
         return r.returncode == 0
 
+    if "firmware" in check_name.lower():
+        with SpinnerContext("Installing firmware-realtek", spinner="dots"):
+            r = run_cmd(["apt-get", "install", "-y", "-qq", "firmware-realtek"])
+        return r.returncode == 0 and bool(_find_firmware_files())
+
+    if "8188eu not blocked" in check_name.lower():
+        ui.warn(f"Remove or comment out 'blacklist 8188eu' / 'install 8188eu' in: {detail}")
+        return False
+
     if "interface" in check_name.lower():
-        with SpinnerContext("Reloading driver module", spinner="dots"):
+        with SpinnerContext("Reloading driver module & rebinding USB", spinner="dots"):
+            for conflict in BLACKLIST_MODULES:
+                run_cmd(["modprobe", "-r", conflict])
+                run_cmd(["rmmod", conflict])
             run_cmd(["rmmod", "8188eu"])
             time.sleep(0.5)
             r = run_cmd(["modprobe", "8188eu"])
+            if shutil.which("rfkill"):
+                run_cmd(["rfkill", "unblock", "wifi"])
+            if shutil.which("udevadm"):
+                run_cmd(["udevadm", "trigger", "--subsystem-match=usb"])
+                run_cmd(["udevadm", "settle", "--timeout=5"])
         time.sleep(1.0)
-        return r.returncode == 0 and _hc_check_interface()[1]
+        if not _hc_check_interface()[1] and r.returncode == 0:
+            adapters = _detect_usb_adapters()
+            supported_ids = [vid for vid, _, kind in adapters if kind == "supported"]
+            if supported_ids and _try_usb_driver_bind(supported_ids):
+                time.sleep(1.0)
+        ok = r.returncode == 0 and _hc_check_interface()[1]
+        if not ok:
+            _print_adapter_diagnostics()
+        return ok
 
     if "Build tools" in check_name:
         with SpinnerContext("Installing build-essential and git", spinner="dots"):
@@ -2286,6 +2710,8 @@ def run_health_check() -> None:
     checks: list[Callable[[], tuple[str, bool, str]]] = [
         _hc_check_kernel_headers,
         _hc_check_blacklist,
+        _hc_check_driver_not_blacklisted,
+        _hc_check_firmware,
         _hc_check_module_file,
         _hc_check_module_loaded,
         _hc_check_conflicting_modules,
@@ -2385,6 +2811,10 @@ def main() -> None:
 
     if PREVIEW_MODE:
         run_animation_preview()
+        sys.exit(0)
+
+    if DIAGNOSE_MODE:
+        run_diagnose()
         sys.exit(0)
 
     _preserve_build_dir = False
@@ -2504,8 +2934,14 @@ def main() -> None:
             _preserve_build_dir = True
             ui.fox("sad")
             ui.warn("Installation could not be completed even after auto-repair.")
+            if _blacklist_updated and not _find_custom_ko_files(get_kernel_release()):
+                ui.warn(
+                    f"Note: {BLACKLIST_FILE} blacklisted stock r8188eu/rtl8xxxu, and no 8188eu.ko is installed yet. "
+                    "Re-run after resolving the error above (or remove those lines if you want to restore stock drivers)."
+                )
             if os.path.isdir(CLONE_DIR):
                 ui.info(f"Preserved build directory for debugging: {CLONE_DIR}")
+            ui.info("Run diagnostics anytime with: sudo python3 install_rtl8188eus.py --diagnose")
             ui.info("Please check the error output above and report an issue at:")
             ui.info("  https://github.com/cid-moosa/KALI-FOX/issues")
 
@@ -2521,11 +2957,11 @@ def main() -> None:
 if __name__ == "__main__":
     _bootstrap_rich()
     if not RICH_AVAILABLE:
-        if PREVIEW_MODE:
+        if PREVIEW_MODE or DIAGNOSE_MODE:
             print(
-                "\n[INFO] Running preview in plain-text mode ('rich' is not installed).\n"
+                "\n[INFO] Running in plain-text mode ('rich' is not installed).\n"
                 "       Install 'rich' (apt install python3-rich or pip install rich)\n"
-                "       for full animated TUI preview.\n"
+                "       for full animated TUI output.\n"
             )
         else:
             print(
