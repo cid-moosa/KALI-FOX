@@ -18,9 +18,10 @@ The main goal of this automation is to install drivers that allow **monitor mode
 - Installs official Kali DKMS drivers & upstream patches automatically
 - Blacklists incompatible stock drivers (`r8188eu` & `rtl8xxxu`)
 - Auto-repairs build warnings and API mismatches on modern Kali kernels (6.8+ / 7.0+)
-- Deletes temporary build files and installer caches after installation
+- Deletes temporary build files (`/usr/src/rtl8188eus`, `/tmp/rtl8188eus`, `/tmp/8188eu`) on success while **preserving the `KALI-FOX` folder**
+- Automatically enters **Health Check Mode** when the custom `8188eu` driver is already installed (10 deep checks + auto-heal + verification re-scan)
 - Includes `--fix-monitor` tool to automatically configure Monitor Mode & Wifite
-- Automatically reboots the system upon successful installation
+- Automatically reboots the system upon successful installation in interactive TTY mode (10s countdown; press `Ctrl+C` to cancel)
 
 ---
 
@@ -72,6 +73,21 @@ sudo python3 install_rtl8188eus.py
 sudo python3 install_rtl8188eus.py --fix-monitor
 sudo wifite -i wlan0 --kill
 ```
+
+### Additional CLI Flags
+
+| Flag | Description |
+|------|-------------|
+| `--fix-monitor`, `-m` | Configure Monitor Mode automatically and show Wifite troubleshooting tips |
+| `--force-install` | Skip Health Check Mode and run a fresh driver installation |
+| `--no-update` | Skip the automatic fast-forward self-update check |
+| `--fast` | Scale finite animation delays by `0.35x` for snappier runs |
+| `--preview-animations` | Safely preview all finite animations without root, self-update, cleanup, or reboot |
+
+### Self-Update & Folder Safety
+
+- KALI-FOX **never deletes its own repository folder**. Only temporary build directories (`/usr/src/rtl8188eus`, `/tmp/rtl8188eus`, `/tmp/8188eu`) are cleaned up after a successful installation (and `/usr/src/rtl8188eus` is preserved on failure for debugging).
+- Auto-update runs `git` anchored to the script directory as `.git`'s non-root owner (via `sudo -u`) to avoid root-owned files in `.git/`, skips when tracked files have local edits, and uses fast-forward-only merges (`git merge --ff-only origin/master`).
 
 ---
 

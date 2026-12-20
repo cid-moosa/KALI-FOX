@@ -16,17 +16,23 @@ Usage:
 import os
 import sys
 import shutil
-import signal
 import subprocess
 import platform
 import atexit
 import time
-import itertools
 import glob
-import textwrap
+import math
 import random
+import re
+from typing import Callable
+import unicodedata
 
-# ── Rich dependency gate & Bootstrap ──────────────────────────────────────────
+try:
+    import pwd
+except ImportError:
+    pwd = None
+
+# ── Rich dependency gate ──────────────────────────────────────────────────────
 try:
     from rich import box
     from rich.console import Console
@@ -37,6 +43,8 @@ try:
     from rich.rule import Rule
     from rich.align import Align
     from rich.live import Live
+    from rich.markup import escape as _rich_escape
+    from rich.cells import cell_len as _rich_cell_len
     from rich.progress import (
         Progress,
         SpinnerColumn,
@@ -49,19 +57,38 @@ try:
 except ImportError:
     RICH_AVAILABLE = False
 
-if not RICH_AVAILABLE and not os.environ.get("RICH_AUTO_INSTALL_ATTEMPTED"):
+# ── CLI flags & Runtime state ─────────────────────────────────────────────────
+FAST_MODE = "--fast" in sys.argv
+PREVIEW_MODE = "--preview-animations" in sys.argv
+_preserve_build_dir = False
+
+
+def _bootstrap_rich() -> None:
+    """Auto-install 'rich' on first CLI run (never runs on import or preview mode)."""
+    global RICH_AVAILABLE
+    if RICH_AVAILABLE or PREVIEW_MODE or os.environ.get("RICH_AUTO_INSTALL_ATTEMPTED"):
+        return
+
     print("\n  [KALI-FOX] 'rich' library is missing. Installing it automatically for the best UI experience...")
     os.environ["RICH_AUTO_INSTALL_ATTEMPTED"] = "1"
+    installed_ok = False
     try:
-        if os.geteuid() == 0:
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
             subprocess.run(["apt-get", "update", "-qq"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            subprocess.run(["apt-get", "install", "-y", "-qq", "python3-rich"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            r = subprocess.run(["apt-get", "install", "-y", "-qq", "python3-rich"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            installed_ok = r.returncode == 0
         else:
-            subprocess.run([sys.executable, "-m", "pip", "install", "rich", "--user"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    except Exception:
-        pass
-    print("  [KALI-FOX] Restarting installer...\n")
-    os.execv(sys.executable, [sys.executable] + sys.argv)
+            r = subprocess.run([sys.executable, "-m", "pip", "install", "rich", "--user"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            installed_ok = r.returncode == 0
+    except OSError:
+        installed_ok = False
+
+    if installed_ok:
+        print("  [KALI-FOX] Restarting installer...\n")
+        os.execv(sys.executable, [sys.executable, os.path.realpath(__file__), *sys.argv[1:]])
+    else:
+        print("  [KALI-FOX] Could not auto-install 'rich'. Continuing in plain-text mode.\n")
+
 
 # ── Constants ─────────────────────────────────────────────────────────────────
 REPO_URLS = [
@@ -70,10 +97,9 @@ REPO_URLS = [
     "https://github.com/lwfinger/rtl8188eu.git",
 ]
 REPO_URL = REPO_URLS[0]
-REPO_TARBALL = "https://codeload.github.com/gglluukk/rtl8188eus/tar.gz/refs/heads/master"
 CLONE_DIR = "/usr/src/rtl8188eus"
 BLACKLIST_FILE = "/etc/modprobe.d/realtek.conf"
-BLACKLIST_LINE = "blacklist r8188eu"
+BLACKLIST_MODULES = ("r8188eu", "rtl8xxxu")
 REQUIRED_PACKAGES = [
     "build-essential",
     "libelf-dev",
@@ -86,7 +112,8 @@ REQUIRED_PACKAGES = [
     "realtek-rtl8188eus-dkms",
 ]
 TOTAL_STEPS = 6
-MAX_RETRIES = 3
+FRAC_BLOCKS = ("", "▏", "▎", "▍", "▌", "▋", "▊", "▉")
+KO_SUFFIXES = (".ko", ".ko.xz", ".ko.zst", ".ko.gz")
 
 # ── ASCII Art ─────────────────────────────────────────────────────────────────
 
@@ -108,6 +135,22 @@ MODEL_ART = r"""
     ░██    ░██                 ░██░██ ░██░██ ░██  ░██░██     ░██     ░██       ░██      ░██  ░██░██
     ░██    ░██                 ░████   ░████ ░██   ░████     ░██    ░██       ░██       ░██   ░████
     ░██    ░██████████         ░███     ░███ ░██    ░███     ░██    ░████████ ░████████ ░██    ░███
+"""
+
+LOGO_ART_COMPACT = r"""
+█  █  ██  █    ███     ████  ██  █   █
+█ █  █  █ █     █      █    █  █  █ █
+██   ████ █     █  ███ ███  █  █   █
+█ █  █  █ █     █      █    █  █  █ █
+█  █ █  █ ████ ███     █     ██  █   █
+"""
+
+MODEL_ART_COMPACT = r"""
+█████ █       █   █ █   █ █████  ███   ███  █   █
+  █   █       █   █ ██  █    █  █   █ █   █ ██  █
+  █   █   ███ █ █ █ █ █ █   █     ██    ██  █ █ █
+  █   █       ██ ██ █  ██  █     █     █    █  ██
+  █   █████   █   █ █   █  █    █████ █████ █   █
 """
 
 FOX_HAPPY = r"""
@@ -138,17 +181,131 @@ FOX_REPAIR = r"""
       /\_/\
      ( >.< )    🔧 Auto-repairing...
       > ^ <
-     /|🔧|\
+     /|🔧 |\
     (_|   |_)
 """
 
 # ── TTY-aware output layer ────────────────────────────────────────────────────
 
-IS_TTY = sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
+IS_TTY = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+
+
+def _esc(text: str) -> str:
+    """Escape Rich markup characters when Rich is available."""
+    return _rich_escape(text) if RICH_AVAILABLE else text
+
+
+def _fallback_cell_len(text: str) -> int:
+    """Estimate terminal cell width using stdlib unicodedata."""
+    total = 0
+    for ch in text:
+        if unicodedata.category(ch) in ("Mn", "Me", "Cf"):
+            continue
+        if unicodedata.east_asian_width(ch) in ("W", "F"):
+            total += 2
+        else:
+            total += 1
+    return total
+
+
+def _cell_len(text: str) -> int:
+    """Return display width in terminal cells."""
+    if RICH_AVAILABLE:
+        return _rich_cell_len(text)
+    return _fallback_cell_len(text)
+
+
+def _pad_right(text: str, width: int) -> str:
+    return text + (" " * max(0, width - _cell_len(text)))
+
+
+def _pad_left(text: str, width: int) -> str:
+    return (" " * max(0, width - _cell_len(text))) + text
+
+
+def _center_cell(text: str, width: int) -> str:
+    pad = max(0, width - _cell_len(text))
+    left = pad // 2
+    right = pad - left
+    return (" " * left) + text + (" " * right)
+
+
+def _term_width(default: int = 80) -> int:
+    return max(1, shutil.get_terminal_size(fallback=(default, 24)).columns)
+
+
+def _clamped_width(cols: int, margin: int = 6, cap: int = 70) -> int:
+    return max(1, min(cols - margin, cap))
+
+
+def _anim_sleep(seconds: float) -> None:
+    """Sleep for finite animation frames; no-op when non-TTY, 0.35x in --fast."""
+    if not IS_TTY or seconds <= 0:
+        return
+    time.sleep(seconds * (0.35 if FAST_MODE else 1.0))
+
+
+def _ease_out_cubic(t: float) -> float:
+    t = max(0.0, min(1.0, t))
+    return 1.0 - (1.0 - t) ** 3
+
+
+def _dot_leader(name: str, target_w: int) -> str:
+    return "." * max(2, target_w - _cell_len(name))
+
+
+def _helix_frame(step: int, width: int = 12) -> tuple[str, str, str]:
+    """Generate a single sinusoidal double-helix frame (left strand, rungs, right strand)."""
+    phase = step * (math.pi / 4.0)
+    mid = (width - 1) / 2.0
+    amp = max(2.0, mid - 0.5)
+    pos_a = int(round(mid + amp * math.sin(phase)))
+    pos_b = int(round(mid + amp * math.sin(phase + math.pi)))
+    left, right = min(pos_a, pos_b), max(pos_a, pos_b)
+    rung_char = ("═", "─", "·", "─")[step % 4]
+    if left == right:
+        return (" " * left, "◆", " " * (width - 1 - right))
+    lead = " " * left
+    middle = rung_char * max(0, right - left - 1)
+    tail = " " * max(0, width - 1 - right)
+    return (f"{lead}●", middle, f"●{tail}")
+
+
+def _make_matrix_state(width: int, lines: int) -> tuple[list[int], list[int], list[int]]:
+    """Initialize column head positions, speeds, and fading tail lengths."""
+    heads = [random.randint(-lines * 2, lines - 1) for _ in range(width)]
+    speeds = [random.choice((1, 1, 2)) for _ in range(width)]
+    tails = [random.randint(2, max(3, lines)) for _ in range(width)]
+    return heads, speeds, tails
 
 
 class PlainPrinter:
     """Fallback when rich is unavailable or stdout is not a TTY."""
+
+    @staticmethod
+    def clear() -> None:
+        return
+
+    @staticmethod
+    def rule(title: str, *, style: str = "bright_magenta") -> None:  # noqa: ARG004
+        print(f"\n── {title} ──\n")
+
+    @staticmethod
+    def panel(
+        body: str,
+        *,
+        title: str = "",
+        border_style: str = "bright_cyan",  # noqa: ARG004
+        padding: tuple[int, int] = (1, 2),  # noqa: ARG004
+        double: bool = False,  # noqa: ARG004
+    ) -> None:
+        if title:
+            print(f"\n{'=' * 60}")
+            print(f" {title}")
+            print("=" * 60)
+        print(body)
+        if title:
+            print("=" * 60)
 
     @staticmethod
     def info(msg: str) -> None:
@@ -171,10 +328,15 @@ class PlainPrinter:
         print(f"  [  FIX] 🔧 {msg}")
 
     @staticmethod
-    def header(_msg: str) -> None:
-        print(LOGO_ART)
-        print("  RTL8188EUS Driver Installer for Kali Linux — Self-Healing Edition")
-        print("=" * 70)
+    def header(_msg: str = "KALI-FOX", *, clear: bool = True) -> None:  # noqa: ARG004
+        cols = _term_width()
+        art = LOGO_ART_COMPACT if cols < 88 else LOGO_ART
+        print(art)
+        if cols < 88:
+            print("  RTL8188EUS Installer — Self-Healing DKMS Edition")
+        else:
+            print("  RTL8188EUS Driver Installer for Kali Linux — Self-Healing Edition")
+        print("=" * _clamped_width(cols, margin=0, cap=70))
 
     @staticmethod
     def step_header(msg: str) -> None:
@@ -182,16 +344,21 @@ class PlainPrinter:
 
     @staticmethod
     def phase(step: int, msg: str) -> None:
-        bar = "█" * step + "░" * (TOTAL_STEPS - step)
+        bar = "█" * step + "░" * max(0, TOTAL_STEPS - step)
         print(f"\n  [{bar}]  Phase {step}/{TOTAL_STEPS} — {msg}")
 
     @staticmethod
     def summary(rows: list[tuple[str, str]]) -> None:
-        print("\n┌───────────────────────────────────────────────────────────┐")
+        label_w = max([24] + [_cell_len(label) for label, _ in rows])
+        status_w = max([12] + [_cell_len(status) for _, status in rows])
+        inner_w = label_w + status_w + 9
+        print(f"\n┌{'─' * inner_w}┐")
         for label, status in rows:
             tag = "✓" if "success" in status.lower() else ("🔧" if "repair" in status.lower() else "✗")
-            print(f"│  {tag}  {label:<34} {status:>16} │")
-        print("└───────────────────────────────────────────────────────────┘")
+            left = _pad_right(label, label_w)
+            right = _pad_left(status, status_w)
+            print(f"│  {_pad_right(tag, 2)}  {left}  {right} │")
+        print(f"└{'─' * inner_w}┘")
 
     @staticmethod
     def fox(variant: str = "happy") -> None:
@@ -200,189 +367,397 @@ class PlainPrinter:
 
     @staticmethod
     def disclaimer() -> None:
-        print("\n┌────────────────────────────────────────────────────────────────────┐")
-        print("│                            DISCLAIMER                             │")
-        print("│  Installs drivers for TP-Link TL-WN722N V2/V3 (RTL8188EUS).       │")
-        print("│  Requires Kali Linux with root privileges.                         │")
-        print("│  This will blacklist r8188eu and compile a new kernel module.       │")
-        print("│  All errors are auto-repaired — no user input needed.              │")
-        print("└────────────────────────────────────────────────────────────────────┘")
+        title = "DISCLAIMER"
+        lines = [
+            "Installs drivers for TP-Link TL-WN722N V2/V3 (RTL8188EUS).",
+            "Requires Kali Linux with root privileges.",
+            "This will blacklist r8188eu & rtl8xxxu and build 8188eu.",
+            "All errors are auto-repaired — no user input needed.",
+        ]
+        content_w = max([_cell_len(title)] + [_cell_len(line) for line in lines])
+        inner_w = content_w + 4
+        print(f"\n┌{'─' * inner_w}┐")
+        print(f"│  {_center_cell(title, content_w)}  │")
+        for line in lines:
+            print(f"│  {_pad_right(line, content_w)}  │")
+        print(f"└{'─' * inner_w}┘")
 
     @staticmethod
     def typewriter(msg: str) -> None:
-        for ch in msg:
+        clean = msg[2:] if msg.startswith("  ") else msg
+        if not IS_TTY or FAST_MODE:
+            print(f"  {clean}")
+            return
+        sys.stdout.write("  ")
+        for ch in clean:
             sys.stdout.write(ch)
             sys.stdout.flush()
-            time.sleep(0.02)
+            _anim_sleep(0.015)
         print()
 
     @staticmethod
-    def globe_spin(message: str, duration: float = 2.0) -> None:
-        frames = ["🌍", "🌎", "🌏"]
-        end = time.time() + duration
-        while time.time() < end:
-            for f in frames:
-                sys.stdout.write(f"\r  {f}  {message}")
-                sys.stdout.flush()
-                time.sleep(0.2)
+    def globe_spin(message: str, duration: float = 1.2) -> None:
+        if not IS_TTY:
+            print(f"  🌍  {message}")
+            return
+        frames = ("🌍", "🌎", "🌏")
+        effective = max(0.0, duration) * (0.35 if FAST_MODE else 1.0)
+        end = time.monotonic() + effective
+        idx = 0
+        while True:
+            now = time.monotonic()
+            if now >= end:
+                break
+            sys.stdout.write(f"\r  {frames[idx % len(frames)]}  {message}\033[K")
+            sys.stdout.flush()
+            idx += 1
+            time.sleep(min(0.15, end - now))
         print()
 
     @staticmethod
     def model_banner() -> None:
-        print(MODEL_ART)
+        cols = _term_width()
+        print(MODEL_ART_COMPACT if cols < 100 else MODEL_ART)
 
     @staticmethod
-    def repair_animation(message: str, duration: float = 1.5) -> None:
-        icons = itertools.cycle(["🔧", "🔩", "⚙️", "🛠️"])
-        end = time.time() + duration
-        while time.time() < end:
-            sys.stdout.write(f"\r  {next(icons)}  {message}")
+    def repair_animation(message: str, duration: float = 1.0) -> None:
+        if not IS_TTY:
+            print(f"  🔧  {message}")
+            return
+        icons = ("🔧", "🔩", "🔨", "⚡")
+        effective = max(0.0, duration) * (0.35 if FAST_MODE else 1.0)
+        end = time.monotonic() + effective
+        idx = 0
+        while True:
+            now = time.monotonic()
+            if now >= end:
+                break
+            sys.stdout.write(f"\r  {icons[idx % len(icons)]}  {message}\033[K")
             sys.stdout.flush()
-            time.sleep(0.15)
+            idx += 1
+            time.sleep(min(0.12, end - now))
         print()
 
     @staticmethod
-    def matrix_rain(lines: int = 5) -> None:
-        """Brief matrix-style hex rain — plain text fallback."""
+    def matrix_rain(lines: int = 6) -> None:
+        """Brief matrix-style hex rain — plain text TTY-safe fallback."""
+        if not IS_TTY or lines <= 0:
+            return
         hex_chars = "0123456789ABCDEF"
-        width = min(shutil.get_terminal_size().columns, 80)
+        width = _clamped_width(_term_width(), margin=4, cap=76)
         for _ in range(lines):
             row = "".join(random.choice(hex_chars) for _ in range(width))
             print(f"  {row}")
-            time.sleep(0.08)
-        # Clear the rain lines
+            _anim_sleep(0.06)
         for _ in range(lines):
             sys.stdout.write("\033[A\033[K")
         sys.stdout.flush()
 
     @staticmethod
     def scan_sweep(label: str, items: list[tuple[str, bool]]) -> None:
-        """Render each check item with a scanning cursor, then result."""
+        """Render each check item with a scanning cursor (TTY only), then result."""
+        name_w = max(8, _clamped_width(_term_width(), margin=18, cap=50))
         print(f"\n  ── {label} ──")
         for name, passed in items:
+            leader = _dot_leader(name, name_w)
+            if IS_TTY:
+                for sc in ("▸", "▹"):
+                    sys.stdout.write(f"\r  {sc} {name}{leader} [ ... ]\033[K")
+                    sys.stdout.flush()
+                    _anim_sleep(0.05)
+                sys.stdout.write("\r\033[K")
             tag = "✓ OK" if passed else "✗ FAIL"
-            print(f"  ▸ {name:.<50} [{tag}]")
+            print(f"  ▸ {name}{leader} [{tag}]")
         print()
+
+    @staticmethod
+    def scan_sweep_live(
+        label: str,
+        checks: list[Callable[[], tuple[str, bool, str]]],
+    ) -> list[tuple[str, bool, str]]:
+        """Execute each check live and print the result row."""
+        name_w = max(8, _clamped_width(_term_width(), margin=18, cap=50))
+        results: list[tuple[str, bool, str]] = []
+        print(f"\n  ── {label} ──")
+        for idx, check_fn in enumerate(checks, start=1):
+            if IS_TTY:
+                sys.stdout.write(f"\r  ▸ Check {idx}/{len(checks)} [ ... ]\033[K")
+                sys.stdout.flush()
+            name, passed, detail = check_fn()
+            results.append((name, passed, detail))
+            leader = _dot_leader(name, name_w)
+            if IS_TTY:
+                sys.stdout.write(f"\r  ▸ {name}{leader} [ ... ]\033[K")
+                sys.stdout.flush()
+                _anim_sleep(0.04)
+                sys.stdout.write("\r\033[K")
+            tag = "✓ OK" if passed else "✗ FAIL"
+            print(f"  ▸ {name}{leader} [{tag}]")
+        print()
+        return results
 
     @staticmethod
     def wipe_transition(label: str) -> None:
         """Horizontal bar wipe that reveals a section title."""
-        width = min(shutil.get_terminal_size().columns - 4, 70)
-        for i in range(0, width, 4):
-            bar = "━" * i + "▸"
-            sys.stdout.write(f"\r  {bar}")
-            sys.stdout.flush()
-            time.sleep(0.01)
-        sys.stdout.write(f"\r  {'━' * width}\n")
+        width = _clamped_width(_term_width(), margin=6, cap=70)
+        if IS_TTY:
+            total_frames = 14
+            for frame in range(total_frames):
+                prog = _ease_out_cubic(frame / max(1, total_frames - 1))
+                filled = max(1, int(round(prog * width)))
+                sys.stdout.write(f"\r  {'━' * max(0, filled - 1)}▸\033[K")
+                sys.stdout.flush()
+                _anim_sleep(1.0 / 30.0)
+            sys.stdout.write(f"\r  {'━' * width}\033[K\n")
+        else:
+            print(f"  {'━' * width}")
         print(f"  ◆ {label}")
         print(f"  {'━' * width}")
 
     @staticmethod
     def pulse_text(msg: str) -> None:
-        """Text emphasis effect — plain text just prints bold-style."""
+        """Text emphasis effect — plain text prints cleanly."""
         print(f"  ★ {msg}")
 
     @staticmethod
-    def countdown_bar(seconds: int = 10) -> None:
-        """Visual countdown bar that drains from full to empty."""
-        width = 30
-        for i in range(seconds, 0, -1):
-            filled = int((i / seconds) * width)
-            bar = "█" * filled + "░" * (width - filled)
-            sys.stdout.write(f"\r  [{bar}]  {i}s remaining ")
+    def countdown_bar(seconds: int = 10, *, scale_fast: bool = True) -> bool:
+        """Visual countdown bar that drains from full to empty. Returns False on Ctrl+C."""
+        cols = _term_width()
+        width = max(6, min(cols - 22, 30)) if cols > 12 else max(1, cols - 2)
+        if not IS_TTY or seconds <= 0:
+            if not IS_TTY:
+                print(f"  [{'░' * width}]  Countdown skipped (plain/non-TTY mode).")
+            else:
+                print(f"  [{'░' * width}]  Rebooting now...")
+            return True
+
+        effective = seconds * (0.35 if (FAST_MODE and scale_fast) else 1.0)
+        end = time.monotonic() + effective
+        try:
+            while True:
+                now = time.monotonic()
+                remaining = max(0.0, end - now)
+                if remaining <= 0.0:
+                    break
+                frac = remaining / effective
+                filled = int(round(frac * width))
+                bar = "█" * filled + "░" * max(0, width - filled)
+                secs_left = int(math.ceil(remaining))
+                sys.stdout.write(f"\r  [{bar}]  {secs_left}s remaining\033[K")
+                sys.stdout.flush()
+                time.sleep(min(0.2, remaining))
+            sys.stdout.write(f"\r  [{'░' * width}]  Rebooting now...     \n")
             sys.stdout.flush()
-            time.sleep(1)
-        sys.stdout.write(f"\r  {'░' * (width + 2)}  Rebooting now...     \n")
-        sys.stdout.flush()
+            return True
+        except KeyboardInterrupt:
+            print()
+            return False
 
     @staticmethod
     def success_burst(msg: str) -> None:
         """Rapid symbol cascade converging to a centered message."""
-        symbols = ["✦", "✧", "★", "⚡", "✦", "✧"]
-        width = min(shutil.get_terminal_size().columns - 4, 70)
-        for sym in symbols:
-            line = f"  {sym * (width // 2)}"
-            sys.stdout.write(f"\r{line}")
-            sys.stdout.flush()
-            time.sleep(0.06)
-        sys.stdout.write("\r" + " " * (width + 4) + "\r")
-        centered = msg.center(width)
-        print(f"  ⚡ {centered} ⚡")
+        cols = _term_width()
+        width = _clamped_width(cols, margin=4, cap=70)
+        if IS_TTY:
+            symbols = ("✦", "✧", "★", "⚡", "✦", "✧")
+            for sym in symbols:
+                sym_w = max(1, _cell_len(sym))
+                repeat = max(1, width // sym_w)
+                line = (sym * repeat) + (" " * max(0, width - repeat * sym_w))
+                sys.stdout.write(f"\r  {line}\033[K")
+                sys.stdout.flush()
+                _anim_sleep(0.06)
+            sys.stdout.write("\r\033[K")
+        banner_msg = f"⚡ {msg} ⚡"
+        if _cell_len(banner_msg) + 2 <= width:
+            print(f"  {_center_cell(banner_msg, width)}")
+        else:
+            print(f"  {banner_msg}")
         print()
 
     @staticmethod
     def dna_helix(msg: str, duration: float = 1.0) -> None:
-        """Brief double-helix unzip animation revealing a message."""
-        frames = [
-            "╔══╗", "║╔╗║", "║║║║", "╚║║╝",
-            " ║║ ", " ╚╝ ", "  ▼ ",
-        ]
-        for frame in frames:
-            sys.stdout.write(f"\r  {frame}  {msg}")
+        """Finite sinusoidal double-helix animation revealing a message."""
+        if not IS_TTY:
+            print(f"  ▼  {msg}")
+            return
+        frames = 14
+        delay = max(0.0, duration) / frames
+        for i in range(frames):
+            left, mid, right = _helix_frame(i, width=10)
+            sys.stdout.write(f"\r  {left}{mid}{right}  {msg}\033[K")
             sys.stdout.flush()
-            time.sleep(duration / len(frames))
-        print()
+            _anim_sleep(delay)
+        sys.stdout.write("\r\033[K")
+        print(f"  ▼  {msg}")
 
 
 class RichPrinter:
-    """Ultra-vibrant, instant-rendering Cyber TUI powered by rich."""
+    """Vibrant, responsive, one-shot animated Cyber TUI powered by rich."""
 
     def __init__(self) -> None:
         self.console = Console()
 
-    def info(self, msg: str) -> None:
-        self.console.print(f"  [bold bright_cyan]⚡ INFO[/bold bright_cyan]  [white]{msg}[/white]")
-
-    def success(self, msg: str) -> None:
-        self.console.print(f"  [bold black on bright_green] ✓ OK [/bold black on bright_green]  [bold bright_green]{msg}[/bold bright_green]")
-
-    def warn(self, msg: str) -> None:
-        self.console.print(f"  [bold black on bright_yellow] ⚠ WARN [/bold black on bright_yellow]  [bold bright_yellow]{msg}[/bold bright_yellow]")
-
-    def error(self, msg: str) -> None:
-        self.console.print(f"  [bold white on red] ✗ FAIL [/bold white on red]  [bold bright_red]{msg}[/bold bright_red]")
-
-    def repair(self, msg: str) -> None:
-        self.console.print(f"  [bold white on bright_magenta] 🔧 REPAIR [/bold white on bright_magenta]  [bold bright_magenta]{msg}[/bold bright_magenta]")
-
-    def header(self, _msg: str) -> None:
-        # Instant full screen clear and render without line-by-line sleep
+    def clear(self) -> None:
         self.console.clear()
 
-        logo_text = Text()
-        logo_colors = ["bright_magenta", "magenta1", "violet", "bright_cyan", "cyan1", "bright_green", "bright_yellow"]
-        for idx, line in enumerate(LOGO_ART.strip().splitlines()):
-            c = logo_colors[idx % len(logo_colors)]
-            logo_text.append(f"{line}\n", style=f"bold {c}")
+    def rule(self, title: str, *, style: str = "bright_magenta") -> None:
+        self.console.print()
+        self.console.print(Rule(f"[bold bright_cyan] {_esc(title)} [/bold bright_cyan]", style=style))
+        self.console.print()
 
-        subtitle = Text("RTL8188EUS Driver Installer — Self-Healing DKMS Edition", style="bold bright_white")
-        credits_notice = Text("Driver Rights & Credits: aircrack-ng · gglluukk · lwfinger | Created by cid-moosa", style="dim cyan")
-        panel = Panel(
-            Align.center(logo_text + Text("\n") + subtitle + Text("\n") + credits_notice),
-            border_style="bold bright_magenta",
-            box=box.DOUBLE,
-            padding=(1, 2),
-            title="[bold black on bright_magenta] 🦊 KALI-FOX v8.0 [/bold black on bright_magenta]",
-            subtitle="[bold black on bright_cyan] Fully Automated · Self-Cleaning · Zero Prompts [/bold black on bright_cyan]",
-        )
-        self.console.print(panel)
+    def panel(
+        self,
+        body: str,
+        *,
+        title: str = "",
+        border_style: str = "bright_cyan",
+        padding: tuple[int, int] = (1, 2),
+        double: bool = False,
+    ) -> None:
+        self.console.print()
+        self.console.print(Panel(
+            body,
+            title=title or None,
+            border_style=border_style,
+            box=box.DOUBLE if double else box.ROUNDED,
+            padding=padding,
+        ))
+
+    def info(self, msg: str) -> None:
+        line = Text()
+        line.append("  ")
+        line.append("⚡ INFO", style="bold bright_cyan")
+        line.append("  ")
+        line.append(msg, style="white")
+        self.console.print(line)
+
+    def success(self, msg: str) -> None:
+        line = Text()
+        line.append("  ")
+        line.append(" ✓ OK ", style="bold black on bright_green")
+        line.append("  ")
+        line.append(msg, style="bold bright_green")
+        self.console.print(line)
+
+    def warn(self, msg: str) -> None:
+        line = Text()
+        line.append("  ")
+        line.append(" ⚠ WARN ", style="bold black on bright_yellow")
+        line.append("  ")
+        line.append(msg, style="bold bright_yellow")
+        self.console.print(line)
+
+    def error(self, msg: str) -> None:
+        line = Text()
+        line.append("  ")
+        line.append(" ✗ FAIL ", style="bold white on red")
+        line.append("  ")
+        line.append(msg, style="bold bright_red")
+        self.console.print(line)
+
+    def repair(self, msg: str) -> None:
+        line = Text()
+        line.append("  ")
+        line.append(" 🔧 REPAIR ", style="bold white on bright_magenta")
+        line.append("  ")
+        line.append(msg, style="bold bright_magenta")
+        self.console.print(line)
+
+    def header(self, _msg: str = "KALI-FOX", *, clear: bool = True) -> None:
+        if clear:
+            self.console.clear()
+
+        cols = max(1, self.console.width)
+        compact = cols < 88
+        art_lines = (LOGO_ART_COMPACT if compact else LOGO_ART).strip().splitlines()
+        logo_colors = ("bright_magenta", "magenta1", "violet", "bright_cyan", "cyan1", "bright_green", "bright_yellow")
+
+        def _build_panel(visible_rows: int) -> Panel:
+            logo_text = Text()
+            for idx, art_line in enumerate(art_lines):
+                if idx < visible_rows:
+                    c = logo_colors[idx % len(logo_colors)]
+                    logo_text.append(f"{art_line}\n", style=f"bold {c}")
+                else:
+                    logo_text.append("\n")
+
+            if compact:
+                subtitle = Text("RTL8188EUS Installer — Self-Healing DKMS", style="bold bright_white")
+                credits_notice = Text("Credits: aircrack-ng · gglluukk · lwfinger | cid-moosa", style="dim cyan")
+                panel_sub = "[bold black on bright_cyan] Auto · Self-Healing · Zero Prompts [/bold black on bright_cyan]"
+            else:
+                subtitle = Text("RTL8188EUS Driver Installer — Self-Healing DKMS Edition", style="bold bright_white")
+                credits_notice = Text("Driver Rights & Credits: aircrack-ng · gglluukk · lwfinger | Created by cid-moosa", style="dim cyan")
+                panel_sub = "[bold black on bright_cyan] Fully Automated · Self-Cleaning · Zero Prompts [/bold black on bright_cyan]"
+
+            content = Text()
+            content.append_text(logo_text)
+            content.append("\n")
+            content.append_text(subtitle)
+            content.append("\n")
+            content.append_text(credits_notice)
+
+            return Panel(
+                Align.center(content),
+                border_style="bold bright_magenta",
+                box=box.DOUBLE,
+                padding=(1, 1 if compact else 2),
+                title="[bold black on bright_magenta] 🦊 KALI-FOX v8.0 [/bold black on bright_magenta]",
+                subtitle=panel_sub,
+            )
+
+        if IS_TTY:
+            with Live(console=self.console, refresh_per_second=25, transient=True) as live:
+                for rows in range(1, len(art_lines) + 1):
+                    live.update(_build_panel(rows))
+                    _anim_sleep(0.05)
+
+        self.console.print(_build_panel(len(art_lines)))
 
     def step_header(self, msg: str) -> None:
         self.console.print()
-        self.console.print(Rule(f"[bold black on bright_yellow] {msg} [/bold black on bright_yellow]", style="bold bright_cyan"))
+        self.console.print(Rule(f"[bold black on bright_yellow] {_esc(msg)} [/bold black on bright_yellow]", style="bold bright_cyan"))
 
     def phase(self, step: int, msg: str) -> None:
-        filled = "█" * (step * 2)
-        empty = "░" * ((TOTAL_STEPS - step) * 2)
-        pct = int((step / TOTAL_STEPS) * 100)
         self.console.print()
-        self.console.print(
-            f"  [bold bright_cyan]━━━ [bold bright_magenta]Phase {step}/{TOTAL_STEPS}[/bold bright_magenta] [bold white]({pct}%)[/bold white] ━━━[/bold bright_cyan]\n"
-            f"  [bold bright_magenta][{filled}[/bold bright_magenta][dim]{empty}[/dim]]  "
-            f"[bold bright_yellow]{msg}[/bold bright_yellow]"
-        )
+        cols = max(1, self.console.width)
+        bar_w = max(6, min(cols - 56, 20))
+        columns: list[object] = [
+            SpinnerColumn(spinner_name="dots", style="bright_magenta"),
+            TextColumn("[bold bright_cyan]Phase {task.fields[step]}/{task.fields[step_total]}[/bold bright_cyan]"),
+            BarColumn(
+                bar_width=bar_w,
+                style="dim",
+                complete_style="bold bright_magenta",
+                finished_style="bold bright_green",
+            ),
+            TaskProgressColumn(),
+        ]
+        if cols >= 92:
+            columns.append(TimeElapsedColumn())
+        columns.append(TextColumn("[bold bright_yellow]{task.description}[/bold bright_yellow]"))
+
+        with Progress(*columns, console=self.console, transient=False) as progress:  # type: ignore[arg-type]
+            start_val = max(0, step - 1)
+            task_id = progress.add_task(
+                _esc(msg),
+                total=TOTAL_STEPS,
+                completed=start_val,
+                step=step,
+                step_total=TOTAL_STEPS,
+            )
+            if IS_TTY and step > start_val:
+                frames = 5
+                for i in range(1, frames + 1):
+                    progress.update(task_id, completed=start_val + (step - start_val) * (i / frames))
+                    _anim_sleep(0.03)
+            progress.update(task_id, completed=step)
 
     def summary(self, rows: list[tuple[str, str]]) -> None:
+        cols = max(1, self.console.width)
+        step_min = min(36, max(16, cols - 30))
+        status_min = min(22, max(12, cols - step_min - 8))
         table = Table(
             title="[bold black on bright_cyan] ⚡ INSTALLATION SUMMARY DASHBOARD ⚡ [/bold black on bright_cyan]",
             show_header=True,
@@ -390,11 +765,11 @@ class RichPrinter:
             border_style="bold bright_magenta",
             box=box.HEAVY_EDGE,
             title_style="bold",
-            padding=(0, 2),
+            padding=(0, 1 if cols < 80 else 2),
             show_lines=True,
         )
-        table.add_column("Installation Step", style="bold white", min_width=36)
-        table.add_column("Status Result", justify="center", min_width=22)
+        table.add_column("Step", style="bold white", min_width=step_min)
+        table.add_column("Status", justify="center", min_width=status_min)
         for label, status in rows:
             if "success" in status.lower():
                 color = "bold black on bright_green"
@@ -406,8 +781,8 @@ class RichPrinter:
                 color = "bold white on red"
                 icon = "❌"
             table.add_row(
-                f"  {label}",
-                f"[{color}] {icon} {status} [/{color}]",
+                Text(f"  {label}", style="bold white"),
+                Text(f" {icon} {status} ", style=color),
             )
         self.console.print()
         self.console.print(table)
@@ -423,8 +798,22 @@ class RichPrinter:
             "repair": "bright_magenta",
         }.get(variant, "white")
 
-        for line in art.strip().splitlines():
-            self.console.print(Text(f"  {line}", style=f"bold {color}"))
+        def _render_fox(text_art: str) -> Text:
+            t = Text()
+            for line in text_art.strip("\r\n").splitlines():
+                t.append(f"  {line}\n", style=f"bold {color}")
+            return t
+
+        if IS_TTY and variant in ("happy", "working"):
+            eye = "o.o" if variant == "happy" else "•.•"
+            blink_art = art.replace(eye, "-.-", 1)
+            with Live(console=self.console, refresh_per_second=10, transient=True) as live:
+                live.update(_render_fox(art))
+                _anim_sleep(0.16)
+                live.update(_render_fox(blink_art))
+                _anim_sleep(0.16)
+
+        self.console.print(_render_fox(art), end="")
         self.console.print()
 
     def disclaimer(self) -> None:
@@ -439,208 +828,348 @@ class RichPrinter:
             title="[bold black on bright_yellow] ⚠ KALI-FOX SYSTEM DISCLAIMER [/bold black on bright_yellow]",
             border_style="bold bright_yellow",
             box=box.ROUNDED,
-            padding=(1, 3),
+            padding=(1, 2),
         )
         self.console.print(panel)
         self.console.print()
 
     def typewriter(self, msg: str) -> None:
-        self.console.print(f"  [bold bright_cyan]{msg}[/bold bright_cyan]")
+        clean = msg[2:] if msg.startswith("  ") else msg
+        if not IS_TTY or FAST_MODE or len(clean) == 0:
+            line = Text("  ")
+            line.append(clean, style="bold bright_cyan")
+            self.console.print(line)
+            return
 
-    def globe_spin(self, message: str, duration: float = 1.0) -> None:
-        frames = ["🌍", "🌎", "🌏"]
-        cycle = itertools.cycle(frames)
-        with Live(console=self.console, refresh_per_second=10, transient=True) as live:
-            end = time.time() + duration
-            while time.time() < end:
-                globe = next(cycle)
-                live.update(Text.from_markup(f"  {globe}  [bold cyan]{message}[/bold cyan]"))
-                time.sleep(0.1)
+        with Live(console=self.console, refresh_per_second=30, transient=True) as live:
+            for idx in range(1, len(clean) + 1):
+                frame = Text("  ")
+                frame.append(clean[:idx], style="bold bright_cyan")
+                frame.append("▌", style="bold bright_white")
+                live.update(frame)
+                _anim_sleep(0.008)
+        final = Text("  ")
+        final.append(clean, style="bold bright_cyan")
+        self.console.print(final)
+
+    def globe_spin(self, message: str, duration: float = 1.2) -> None:
+        frames = ("🌍", "🌎", "🌏")
+        effective = max(0.0, duration) * (0.35 if FAST_MODE else 1.0)
+        with Live(console=self.console, refresh_per_second=12, transient=True) as live:
+            end = time.monotonic() + effective
+            idx = 0
+            while True:
+                now = time.monotonic()
+                if now >= end:
+                    break
+                frame = Text()
+                frame.append(f"  {frames[idx % len(frames)]}  ")
+                frame.append(message, style="bold cyan")
+                live.update(frame)
+                idx += 1
+                time.sleep(min(0.1, end - now))
 
     def model_banner(self) -> None:
+        cols = max(1, self.console.width)
+        art = MODEL_ART_COMPACT if cols < 100 else MODEL_ART
         self.console.print()
-        for line in MODEL_ART.strip().splitlines():
-            self.console.print(f"[bold bright_cyan]{line}[/bold bright_cyan]")
+        for line in art.strip().splitlines():
+            self.console.print(Text(line, style="bold bright_cyan"))
         self.console.print()
 
     def repair_animation(self, message: str, duration: float = 1.0) -> None:
-        icons = ["🔧", "🔩", "⚙️ ", "🛠️"]
-        cycle = itertools.cycle(icons)
-        with Live(console=self.console, refresh_per_second=10, transient=True) as live:
-            end = time.time() + duration
-            while time.time() < end:
-                icon = next(cycle)
-                live.update(Text.from_markup(f"  {icon}  [bold magenta]{message}[/bold magenta]"))
-                time.sleep(0.1)
-            end = time.time() + duration
-            while time.time() < end:
-                icon = next(cycle)
-                live.update(
-                    Text.from_markup(
-                        f"  {icon} [bold bright_magenta]{message}[/bold bright_magenta]"
-                    )
-                )
-                time.sleep(0.15)
+        icons = ("🔧", "🔩", "🔨", "⚡")
+        effective = max(0.0, duration) * (0.35 if FAST_MODE else 1.0)
+        with Live(console=self.console, refresh_per_second=12, transient=True) as live:
+            end = time.monotonic() + effective
+            idx = 0
+            while True:
+                now = time.monotonic()
+                if now >= end:
+                    break
+                frame = Text()
+                frame.append(f"  {icons[idx % len(icons)]}  ")
+                frame.append(message, style="bold bright_magenta")
+                live.update(frame)
+                idx += 1
+                time.sleep(min(0.1, end - now))
 
-    def matrix_rain(self, lines: int = 5) -> None:
-        """Brief matrix-style hex rain — rich version with color."""
-        hex_chars = "0123456789ABCDEF"
-        rain_colors = ["bright_green", "green", "bright_cyan", "cyan", "bright_magenta"]
-        width = min(self.console.width, 80)
-        with Live(console=self.console, refresh_per_second=20, transient=True) as live:
-            grid = []
-            for row_idx in range(lines):
-                row = "".join(random.choice(hex_chars) for _ in range(width))
-                grid.append(row)
-            for frame in range(12):
+    def matrix_rain(self, lines: int = 6) -> None:
+        """Finite vertical falling Matrix rain with bright heads and fading tails."""
+        if lines <= 0:
+            return
+        cols = max(1, self.console.width)
+        width = _clamped_width(cols, margin=4, cap=76)
+        glyphs = "0123456789ABCDEF#$%*+=:."
+        heads, speeds, tails = _make_matrix_state(width, lines)
+        frames = 14
+        with Live(console=self.console, refresh_per_second=24, transient=True) as live:
+            for _ in range(frames):
                 display = Text()
-                for row_idx, row in enumerate(grid):
-                    color = rain_colors[(row_idx + frame) % len(rain_colors)]
-                    shift = random.randint(1, 4)
-                    mutated = row[shift:] + "".join(random.choice(hex_chars) for _ in range(shift))
-                    grid[row_idx] = mutated
-                    display.append(f"  {mutated}\n", style=f"bold {color}")
+                for row in range(lines):
+                    display.append("  ")
+                    for col in range(width):
+                        dist = heads[col] - row
+                        if dist == 0:
+                            display.append(random.choice(glyphs), style="bold bright_white")
+                        elif 1 <= dist <= tails[col]:
+                            ratio = dist / tails[col]
+                            if ratio < 0.35:
+                                style = "bold bright_green"
+                            elif ratio < 0.65:
+                                style = "green"
+                            elif ratio < 0.85:
+                                style = "cyan"
+                            else:
+                                style = "dim green"
+                            display.append(random.choice(glyphs), style=style)
+                        else:
+                            display.append(" ")
+                    if row < lines - 1:
+                        display.append("\n")
                 live.update(display)
-                time.sleep(0.06)
+                for col in range(width):
+                    heads[col] += speeds[col]
+                    if heads[col] - tails[col] > lines:
+                        heads[col] = random.randint(-lines, -1)
+                        speeds[col] = random.choice((1, 1, 2))
+                        tails[col] = random.randint(2, max(3, lines))
+                _anim_sleep(0.05)
+
+    def _print_scan_result(self, name: str, passed: bool, name_w: int) -> None:
+        leader = _dot_leader(name, name_w)
+        row = Text()
+        if passed:
+            row.append("  ✓  ", style="bold bright_green")
+            row.append(name, style="white")
+            row.append(leader, style="dim")
+            row.append("  ")
+            row.append(" PASS ", style="bold black on bright_green")
+        else:
+            row.append("  ✗  ", style="bold bright_red")
+            row.append(name, style="white")
+            row.append(leader, style="dim")
+            row.append("  ")
+            row.append(" FAIL ", style="bold white on red")
+        self.console.print(row)
 
     def scan_sweep(self, label: str, items: list[tuple[str, bool]]) -> None:
         """Render each check item one-by-one with animated scanning cursor."""
+        cols = max(1, self.console.width)
+        name_w = max(8, _clamped_width(cols, margin=18, cap=52))
         self.console.print()
-        self.console.print(Rule(f"[bold bright_cyan] {label} [/bold bright_cyan]", style="bright_magenta"))
+        self.console.print(Rule(f"[bold bright_cyan] {_esc(label)} [/bold bright_cyan]", style="bright_magenta"))
         self.console.print()
         for name, passed in items:
-            # Show scanning state briefly
-            with Live(console=self.console, refresh_per_second=15, transient=True) as live:
-                scan_chars = ["▸", "▹", "▸", "▹"]
-                for sc in scan_chars:
-                    live.update(Text.from_markup(
-                        f"  [bright_yellow]{sc}[/bright_yellow]  [dim]{name:.<52}[/dim]  [bright_yellow]scanning[/bright_yellow]"
-                    ))
-                    time.sleep(0.08)
-            # Show result
-            if passed:
-                self.console.print(
-                    f"  [bold bright_green]✓[/bold bright_green]  [white]{name:.<52}[/white]  "
-                    f"[bold black on bright_green] PASS [/bold black on bright_green]"
-                )
-            else:
-                self.console.print(
-                    f"  [bold bright_red]✗[/bold bright_red]  [white]{name:.<52}[/white]  "
-                    f"[bold white on red] FAIL [/bold white on red]"
-                )
+            leader = _dot_leader(name, name_w)
+            with Live(console=self.console, refresh_per_second=18, transient=True) as live:
+                for sc in ("▸", "▹", "▸"):
+                    frame = Text()
+                    frame.append(f"  {sc}  ", style="bold bright_yellow")
+                    frame.append(name, style="dim")
+                    frame.append(leader, style="dim")
+                    frame.append("  scanning", style="bright_yellow")
+                    live.update(frame)
+                    _anim_sleep(0.055)
+            self._print_scan_result(name, passed, name_w)
         self.console.print()
 
+    def scan_sweep_live(
+        self,
+        label: str,
+        checks: list[Callable[[], tuple[str, bool, str]]],
+    ) -> list[tuple[str, bool, str]]:
+        """Execute each check live during its scanning animation."""
+        cols = max(1, self.console.width)
+        name_w = max(8, _clamped_width(cols, margin=18, cap=52))
+        results: list[tuple[str, bool, str]] = []
+        self.console.print()
+        self.console.print(Rule(f"[bold bright_cyan] {_esc(label)} [/bold bright_cyan]", style="bright_magenta"))
+        self.console.print()
+        for idx, check_fn in enumerate(checks, start=1):
+            with Live(console=self.console, refresh_per_second=18, transient=True) as live:
+                pending = Text()
+                pending.append("  ▸  ", style="bold bright_yellow")
+                pending.append(f"Check {idx}/{len(checks)}", style="dim")
+                pending.append("  scanning...", style="bright_yellow")
+                live.update(pending)
+                name, passed, detail = check_fn()
+                leader = _dot_leader(name, name_w)
+                done = Text()
+                done.append("  ▹  ", style="bold bright_yellow")
+                done.append(name, style="dim")
+                done.append(leader, style="dim")
+                done.append("  scanning", style="bright_yellow")
+                live.update(done)
+                _anim_sleep(0.06)
+            results.append((name, passed, detail))
+            self._print_scan_result(name, passed, name_w)
+        self.console.print()
+        return results
+
     def wipe_transition(self, label: str) -> None:
-        """Horizontal bar wipe that reveals a section title with color gradient."""
-        width = min(self.console.width - 6, 70)
-        wipe_colors = ["bright_magenta", "magenta1", "bright_cyan", "cyan1", "bright_green"]
+        """Smooth eased horizontal gradient wipe revealing a section title."""
+        width = _clamped_width(max(1, self.console.width), margin=6, cap=70)
+        wipe_colors = ("bright_magenta", "magenta1", "bright_cyan", "cyan1", "bright_green")
+        chunk_size = max(1, math.ceil(width / len(wipe_colors)))
+
+        def _gradient_bar(length: int) -> Text:
+            bar = Text("  ")
+            remaining = length
+            pos = 0
+            while remaining > 0:
+                color = wipe_colors[(pos // chunk_size) % len(wipe_colors)]
+                take = min(chunk_size, remaining)
+                bar.append("━" * take, style=f"bold {color}")
+                pos += take
+                remaining -= take
+            return bar
+
+        total_frames = 15
         with Live(console=self.console, refresh_per_second=30, transient=True) as live:
-            for i in range(0, width, 2):
-                bar_text = Text()
-                bar_text.append("  ")
-                for j in range(i + 1):
-                    c = wipe_colors[j % len(wipe_colors)]
-                    bar_text.append("━", style=f"bold {c}")
-                bar_text.append("▸", style="bold bright_white")
-                live.update(bar_text)
-                time.sleep(0.008)
-        # Final reveal
-        bar_text = Text()
-        bar_text.append("  ")
-        for j in range(width):
-            c = wipe_colors[j % len(wipe_colors)]
-            bar_text.append("━", style=f"bold {c}")
-        self.console.print(bar_text)
-        self.console.print(f"  [bold bright_white]◆[/bold bright_white] [bold bright_cyan]{label}[/bold bright_cyan]")
-        bar_text2 = Text()
-        bar_text2.append("  ")
-        for j in range(width):
-            c = wipe_colors[j % len(wipe_colors)]
-            bar_text2.append("━", style=f"bold {c}")
-        self.console.print(bar_text2)
+            for frame in range(total_frames):
+                prog = _ease_out_cubic(frame / max(1, total_frames - 1))
+                filled = max(1, int(round(prog * width)))
+                bar = _gradient_bar(max(0, filled - 1))
+                bar.append("▸", style="bold bright_white")
+                live.update(bar)
+                _anim_sleep(1.0 / 30.0)
+
+        full_bar = _gradient_bar(width)
+        self.console.print(full_bar)
+        title_line = Text("  ")
+        title_line.append("◆", style="bold bright_white")
+        title_line.append(" ")
+        title_line.append(label, style="bold bright_cyan")
+        self.console.print(title_line)
+        self.console.print(full_bar)
 
     def pulse_text(self, msg: str) -> None:
-        """Text renders dim → bright → normal in 3 quick frames."""
-        styles = [
-            ("dim bright_cyan", "dim"),
-            ("bold bright_white", "bold"),
-            ("bold bright_green", "bold"),
-        ]
-        with Live(console=self.console, refresh_per_second=10, transient=True) as live:
-            for text_style, icon_style in styles:
-                live.update(Text.from_markup(
-                    f"  [{icon_style}]★[/{icon_style}]  [{text_style}]{msg}[/{text_style}]"
-                ))
-                time.sleep(0.15)
-        self.console.print(f"  [bold bright_green]★[/bold bright_green]  [bold bright_green]{msg}[/bold bright_green]")
+        """7-frame finite glow ramp escaping markup."""
+        ramp = (
+            ("dim cyan", "dim"),
+            ("cyan", "dim cyan"),
+            ("bright_cyan", "cyan"),
+            ("bold bright_white", "bold bright_white"),
+            ("bold bright_green", "bold bright_green"),
+            ("green", "green"),
+            ("bold bright_green", "bold bright_green"),
+        )
+        with Live(console=self.console, refresh_per_second=20, transient=True) as live:
+            for text_style, icon_style in ramp:
+                frame = Text("  ")
+                frame.append("★", style=icon_style)
+                frame.append("  ")
+                frame.append(msg, style=text_style)
+                live.update(frame)
+                _anim_sleep(0.06)
+        final = Text("  ")
+        final.append("★", style="bold bright_green")
+        final.append("  ")
+        final.append(msg, style="bold bright_green")
+        self.console.print(final)
 
-    def countdown_bar(self, seconds: int = 10) -> None:
-        """Visual countdown bar with color gradient that drains."""
-        width = 30
-        with Live(console=self.console, refresh_per_second=4, transient=False) as live:
-            for i in range(seconds, 0, -1):
-                filled = int((i / seconds) * width)
-                pct = i / seconds
-                if pct > 0.6:
-                    bar_color = "bright_green"
-                elif pct > 0.3:
-                    bar_color = "bright_yellow"
-                else:
-                    bar_color = "bright_red"
-                bar = Text()
-                bar.append("  [", style="bold white")
-                bar.append("█" * filled, style=f"bold {bar_color}")
-                bar.append("░" * (width - filled), style="dim")
-                bar.append("]  ", style="bold white")
-                bar.append(f"{i}s", style=f"bold {bar_color}")
-                bar.append(" remaining", style="dim")
-                live.update(bar)
-                time.sleep(1)
+    def countdown_bar(self, seconds: int = 10, *, scale_fast: bool = True) -> bool:
+        """Smooth ~12 Hz fractional-block countdown bar. Returns False on Ctrl+C."""
+        cols = max(1, self.console.width)
+        width = max(6, min(cols - 24, 30)) if cols > 12 else max(1, cols - 2)
+        if not IS_TTY or seconds <= 0:
             final = Text()
             final.append("  [", style="bold white")
             final.append("░" * width, style="dim")
             final.append("]  ", style="bold white")
             final.append("Rebooting now...", style="bold bright_magenta")
-            live.update(final)
+            self.console.print(final)
+            return True
+
+        effective = seconds * (0.35 if (FAST_MODE and scale_fast) else 1.0)
+        end = time.monotonic() + effective
+        try:
+            with Live(console=self.console, refresh_per_second=15, transient=False) as live:
+                while True:
+                    now = time.monotonic()
+                    remaining = max(0.0, end - now)
+                    if remaining <= 0.0:
+                        break
+                    pct = remaining / effective
+                    if pct > 0.6:
+                        bar_color = "bright_green"
+                    elif pct > 0.3:
+                        bar_color = "bright_yellow"
+                    else:
+                        bar_color = "bright_red"
+                    units = pct * width
+                    full = min(width, int(units))
+                    part_idx = 0 if full >= width else int((units - full) * 8)
+                    partial = FRAC_BLOCKS[part_idx]
+                    empty_count = max(0, width - full - (1 if partial else 0))
+
+                    bar = Text()
+                    bar.append("  [", style="bold white")
+                    bar.append("█" * full + partial, style=f"bold {bar_color}")
+                    bar.append("░" * empty_count, style="dim")
+                    bar.append("]  ", style="bold white")
+                    bar.append(f"{int(math.ceil(remaining))}s", style=f"bold {bar_color}")
+                    bar.append(" remaining", style="dim")
+                    live.update(bar)
+                    time.sleep(min(1.0 / 12.0, remaining))
+
+                final = Text()
+                final.append("  [", style="bold white")
+                final.append("░" * width, style="dim")
+                final.append("]  ", style="bold white")
+                final.append("Rebooting now...", style="bold bright_magenta")
+                live.update(final)
+            return True
+        except KeyboardInterrupt:
+            self.console.print()
+            return False
 
     def success_burst(self, msg: str) -> None:
-        """Rapid symbol cascade converging to a centered success message."""
-        symbols = ["✦", "✧", "★", "⚡", "✦", "✧"]
-        burst_colors = ["bright_magenta", "bright_cyan", "bright_yellow", "bright_green", "bright_white", "bright_magenta"]
-        width = min(self.console.width - 4, 70)
+        """Rapid cell-width-balanced symbol cascade converging to a centered message."""
+        cols = max(1, self.console.width)
+        width = _clamped_width(cols, margin=4, cap=70)
+        symbols = ("✦", "✧", "★", "⚡", "✦", "✧")
+        burst_colors = ("bright_magenta", "bright_cyan", "bright_yellow", "bright_green", "bright_white", "bright_magenta")
         with Live(console=self.console, refresh_per_second=20, transient=True) as live:
             for idx, sym in enumerate(symbols):
-                burst = Text()
-                burst.append("  ")
+                sym_w = max(1, _cell_len(sym))
+                repeat = max(1, width // sym_w)
+                pad = max(0, width - repeat * sym_w)
+                burst = Text("  ")
                 color = burst_colors[idx % len(burst_colors)]
-                burst.append(sym * (width // 2), style=f"bold {color}")
+                burst.append((sym * repeat) + (" " * pad), style=f"bold {color}")
                 live.update(burst)
-                time.sleep(0.07)
-        # Final centered message
+                _anim_sleep(0.065)
         self.console.print()
-        self.console.print(Align.center(
-            Text.from_markup(f"[bold bright_green]⚡ {msg} ⚡[/bold bright_green]")
-        ))
+        banner = Text()
+        banner.append("⚡ ", style="bold bright_yellow")
+        banner.append(msg, style="bold bright_green")
+        banner.append(" ⚡", style="bold bright_yellow")
+        self.console.print(Align.center(banner))
         self.console.print()
 
     def dna_helix(self, msg: str, duration: float = 1.0) -> None:
-        """Brief double-helix unzip animation revealing a message."""
-        helix_frames = [
-            ("╔══╗", "bright_magenta"),
-            ("║╔╗║", "magenta1"),
-            ("║║║║", "bright_cyan"),
-            ("╚║║╝", "cyan1"),
-            (" ║║ ", "bright_yellow"),
-            (" ╚╝ ", "bright_green"),
-            ("  ▼ ", "bright_white"),
-        ]
-        with Live(console=self.console, refresh_per_second=15, transient=True) as live:
-            for frame, color in helix_frames:
-                live.update(Text.from_markup(
-                    f"  [bold {color}]{frame}[/bold {color}]  [bold bright_magenta]{msg}[/bold bright_magenta]"
-                ))
-                time.sleep(duration / len(helix_frames))
-        self.console.print(f"  [bold bright_magenta]  ▼  {msg}[/bold bright_magenta]")
+        """Finite sinusoidal double-helix animation revealing a message."""
+        frames = 14
+        delay = max(0.0, duration) / frames
+        strand_colors = ("bright_magenta", "magenta1", "bright_cyan", "cyan1", "bright_green")
+        with Live(console=self.console, refresh_per_second=20, transient=True) as live:
+            for i in range(frames):
+                left, mid, right = _helix_frame(i, width=10)
+                c1 = strand_colors[i % len(strand_colors)]
+                c2 = strand_colors[(i + 2) % len(strand_colors)]
+                frame = Text("  ")
+                frame.append(left, style=f"bold {c1}")
+                frame.append(mid, style="dim bright_white")
+                frame.append(right, style=f"bold {c2}")
+                frame.append("  ")
+                frame.append(msg, style="bold bright_magenta")
+                live.update(frame)
+                _anim_sleep(delay)
+        final = Text("  ▼  ", style="bold bright_magenta")
+        final.append(msg, style="bold bright_magenta")
+        self.console.print(final)
 
 
 ui: "PlainPrinter | RichPrinter"
@@ -652,7 +1181,7 @@ else:
 
 # ── Spinner context manager ──────────────────────────────────────────────────
 class SpinnerContext:
-    """Wraps rich.status.Status when available; falls back to plain print."""
+    """Wraps rich.status.Status on the shared ui.console; falls back to plain print."""
 
     def __init__(self, message: str, spinner: str = "dots") -> None:
         self.message = message
@@ -660,10 +1189,9 @@ class SpinnerContext:
         self._status: "Status | None" = None
 
     def __enter__(self) -> "SpinnerContext":
-        if RICH_AVAILABLE and IS_TTY:
-            console = Console()
-            self._status = console.status(
-                f"[bold cyan]{self.message}[/bold cyan]",
+        if isinstance(ui, RichPrinter) and IS_TTY:
+            self._status = ui.console.status(
+                f"[bold cyan]{_esc(self.message)}[/bold cyan]",
                 spinner=self.spinner,
                 spinner_style="bright_magenta",
             )
@@ -683,18 +1211,16 @@ def run_cmd(
     cmd: list[str],
     *,
     cwd: str | None = None,
-    critical: bool = False,
     capture: bool = True,
 ) -> subprocess.CompletedProcess[str]:
     """Execute a shell command and return the result. Gracefully catches FileNotFoundError if executable missing."""
     try:
-        result = subprocess.run(
+        return subprocess.run(
             cmd,
             cwd=cwd,
             text=True,
             capture_output=capture,
         )
-        return result
     except FileNotFoundError:
         return subprocess.CompletedProcess(
             args=cmd,
@@ -708,8 +1234,85 @@ def get_kernel_release() -> str:
     return platform.release()
 
 
+def _is_module_loaded(mod_name: str, lsmod_stdout: str | None = None) -> bool:
+    """Return True only when mod_name matches column 1 of an lsmod line exactly."""
+    if lsmod_stdout is None:
+        lsmod_stdout = run_cmd(["lsmod"]).stdout or ""
+    for line in lsmod_stdout.splitlines():
+        parts = line.split()
+        if parts and parts[0] == mod_name:
+            return True
+    return False
+
+
+def _find_custom_ko_files(kernel: str | None = None) -> list[str]:
+    """Return paths matching only custom 8188eu kernel modules (never stock r8188eu or .cmd/.bak files)."""
+    target_kernel = kernel or get_kernel_release()
+    matches = glob.glob(f"/lib/modules/{target_kernel}/**/8188eu.ko*", recursive=True)
+    return [p for p in matches if p.endswith(KO_SUFFIXES)]
+
+
+def _blacklist_entry_present(content: str, module_name: str) -> bool:
+    """Return True only for an uncommented exact 'blacklist <module_name>' directive."""
+    for raw_line in content.splitlines():
+        line = raw_line.split("#", 1)[0].strip()
+        parts = line.split()
+        if len(parts) == 2 and parts[0] == "blacklist" and parts[1] == module_name:
+            return True
+    return False
+
+
+def _ensure_blacklist_entries(modules: tuple[str, ...] = BLACKLIST_MODULES) -> list[str]:
+    """Append any missing blacklist directives without overwriting existing rules."""
+    modprobe_dir = os.path.dirname(BLACKLIST_FILE)
+    os.makedirs(modprobe_dir, exist_ok=True)
+
+    existing_content = ""
+    if os.path.isfile(BLACKLIST_FILE):
+        with open(BLACKLIST_FILE, "r", encoding="utf-8", errors="ignore") as fh:
+            existing_content = fh.read()
+
+    to_add = [mod for mod in modules if not _blacklist_entry_present(existing_content, mod)]
+    if not to_add:
+        return []
+
+    prefix = "\n" if existing_content and not existing_content.endswith("\n") else ""
+    with open(BLACKLIST_FILE, "a", encoding="utf-8") as fh:
+        if prefix:
+            fh.write(prefix)
+        for mod in to_add:
+            fh.write(f"blacklist {mod}\n")
+    return to_add
+
+
+def _detect_wireless_interfaces() -> list[str]:
+    """Detect wireless interfaces via iw, iwconfig, or /sys/class/net."""
+    ifaces: list[str] = []
+    try:
+        if shutil.which("iw"):
+            r = run_cmd(["iw", "dev"])
+            for line in (r.stdout or "").splitlines():
+                parts = line.split()
+                if len(parts) >= 2 and parts[0] == "Interface":
+                    ifaces.append(parts[1])
+        if not ifaces and shutil.which("iwconfig"):
+            r = run_cmd(["iwconfig"])
+            for line in (r.stdout or "").splitlines():
+                if line and not line.startswith(" ") and "no wireless" not in line:
+                    ifaces.append(line.split()[0])
+        if not ifaces and os.path.exists("/sys/class/net"):
+            for entry in sorted(os.listdir("/sys/class/net")):
+                if os.path.exists(f"/sys/class/net/{entry}/wireless") or entry.startswith("wlan"):
+                    ifaces.append(entry)
+    except OSError:
+        pass
+    return ifaces or ["wlan0"]
+
+
 def cleanup_clone_dir() -> None:
-    """Remove the cloned repo directory on exit if it still exists."""
+    """Remove the temporary build directory on exit unless preserved for debugging."""
+    if _preserve_build_dir:
+        return
     if os.path.isdir(CLONE_DIR):
         shutil.rmtree(CLONE_DIR, ignore_errors=True)
 
@@ -717,7 +1320,7 @@ def cleanup_clone_dir() -> None:
 # ── Auto-repair installation steps ───────────────────────────────────────────
 
 def check_root() -> bool:
-    if os.geteuid() != 0:
+    if not hasattr(os, "geteuid") or os.geteuid() != 0:
         ui.error("This script must be run as root.")
         ui.info("Re-run with: sudo python3 install_rtl8188eus.py")
         return False
@@ -785,6 +1388,7 @@ def step_install_dependencies() -> str:
 
             if any(p in failed_pkgs for p in ["build-essential", "git"]):
                 ui.error("Critical packages missing — cannot continue")
+                return "failed"
             ui.repair(f"Installed {len(packages) - len(failed_pkgs)}/{len(packages)} packages")
             return "repaired"
         else:
@@ -812,12 +1416,14 @@ def step_unload_module() -> str:
             unloaded_any = True
         else:
             lsmod = run_cmd(["lsmod"])
-            if mod in (lsmod.stdout or ""):
+            if _is_module_loaded(mod, lsmod.stdout or ""):
                 ui.warn(f"rmmod {mod} failed — trying force unload")
                 result = run_cmd(["rmmod", "-f", mod])
                 if result.returncode == 0:
                     ui.repair(f"Module {mod} force-unloaded")
                     unloaded_any = True
+                else:
+                    ui.warn(f"Could not unload {mod} — blacklist + reboot will clear it")
 
     if not unloaded_any:
         ui.info("Conflicting modules (r8188eu / rtl8xxxu) were not loaded")
@@ -830,43 +1436,23 @@ def step_blacklist() -> str:
     ui.phase(3, "Blacklisting conflicting drivers")
     ui.step_header("Step 3 · Blacklisting r8188eu & rtl8xxxu")
 
-    blacklist_lines = [
-        "blacklist r8188eu",
-        "blacklist rtl8xxxu",
-    ]
-
-    modprobe_dir = os.path.dirname(BLACKLIST_FILE)
-    os.makedirs(modprobe_dir, exist_ok=True)
-
-    existing_content = ""
-    if os.path.isfile(BLACKLIST_FILE):
-        try:
-            with open(BLACKLIST_FILE, "r") as fh:
-                existing_content = fh.read()
-        except PermissionError:
-            pass
-
-    to_add = [line for line in blacklist_lines if line not in existing_content]
-
-    if not to_add:
-        ui.info("r8188eu and rtl8xxxu are already blacklisted — skipping")
-        return "success"
-
     try:
-        with open(BLACKLIST_FILE, "a") as fh:
-            for line in to_add:
-                fh.write(f"{line}\n")
-        ui.success(f"Wrote {len(to_add)} blacklist rule(s) → {BLACKLIST_FILE}")
+        added = _ensure_blacklist_entries(BLACKLIST_MODULES)
+        if not added:
+            ui.info("r8188eu and rtl8xxxu are already blacklisted — skipping")
+            return "success"
+        ui.success(f"Wrote {len(added)} blacklist rule(s) → {BLACKLIST_FILE}")
         return "success"
     except OSError as exc:
         ui.error(f"Failed to write blacklist file: {exc}")
         return "failed"
 
 
-def step_clone(repo_url: str | None = None) -> str:
+def step_clone(repo_url: str | None = None, *, emit_phase: bool = True) -> str:
     """Returns 'success', 'repaired', or 'failed'."""
     target_repo = repo_url or REPO_URL
-    ui.phase(4, "Cloning driver source")
+    if emit_phase:
+        ui.phase(4, "Cloning driver source")
     repo_name = f"{target_repo.split('/')[-2]}/{target_repo.split('/')[-1]}"
     ui.step_header(f"Step 4 · Cloning driver source ({repo_name})")
 
@@ -913,15 +1499,22 @@ def step_clone(repo_url: str | None = None) -> str:
             result = run_cmd(["curl", "-sL", tarball_url, "-o", tarball])
 
     if result.returncode == 0 and os.path.isfile(tarball):
-        os.makedirs(CLONE_DIR, exist_ok=True)
-        run_cmd(["tar", "xzf", tarball, "-C", "/tmp/"])
-        extracted = glob.glob("/tmp/rtl8188eus-*") or glob.glob("/tmp/rtl8188eu-*")
-        if extracted:
-            if os.path.isdir(CLONE_DIR):
-                shutil.rmtree(CLONE_DIR, ignore_errors=True)
-            os.rename(extracted[0], CLONE_DIR)
-        if os.path.isfile(tarball):
-            os.remove(tarball)
+        try:
+            tar_r = run_cmd(["tar", "xzf", tarball, "-C", "/tmp/"])
+            if tar_r.returncode == 0:
+                extracted = [
+                    p for p in (glob.glob("/tmp/rtl8188eus-*") or glob.glob("/tmp/rtl8188eu-*"))
+                    if os.path.isdir(p)
+                ]
+                if extracted:
+                    if os.path.isdir(CLONE_DIR):
+                        shutil.rmtree(CLONE_DIR, ignore_errors=True)
+                    shutil.move(extracted[0], CLONE_DIR)
+            else:
+                ui.warn("Failed to extract driver tarball")
+        finally:
+            if os.path.isfile(tarball):
+                os.remove(tarball)
 
     if os.path.isdir(CLONE_DIR) and os.path.isfile(os.path.join(CLONE_DIR, "Makefile")):
         ui.repair(f"Source obtained via tarball → {CLONE_DIR}")
@@ -958,6 +1551,8 @@ def _copy_headers_to_all_subdirs() -> None:
         os.makedirs(sdir, exist_ok=True)
         for h in headers:
             dst = os.path.join(sdir, os.path.basename(h))
+            if os.path.abspath(h) == os.path.abspath(dst):
+                continue
             try:
                 shutil.copy2(h, dst)
             except Exception:
@@ -981,17 +1576,19 @@ def _patch_makefile_includes() -> None:
     ]
 
     if os.path.isfile(makefile_path):
-        with open(makefile_path, "r") as fh:
+        with open(makefile_path, "r", encoding="utf-8", errors="ignore") as fh:
             makefile_text = fh.read()
 
-        with open(makefile_path, "a") as fh:
-            fh.write("\n# -- KALI-FOX patch: ccflags-y & subdir-ccflags-y --\n")
-            for line in patch_lines:
-                if line not in makefile_text:
+        missing_lines = [line for line in patch_lines if line not in makefile_text]
+        if missing_lines:
+            prefix = "\n" if makefile_text and not makefile_text.endswith("\n") else ""
+            with open(makefile_path, "a", encoding="utf-8") as fh:
+                fh.write(f"{prefix}\n# -- KALI-FOX patch: ccflags-y & subdir-ccflags-y --\n")
+                for line in missing_lines:
                     fh.write(f"{line}\n")
 
     # Create explicit Kbuild file to ensure subdirectories inherit flags in Kbuild
-    with open(kbuild_path, "w") as fh:
+    with open(kbuild_path, "w", encoding="utf-8") as fh:
         fh.write("\n".join(patch_lines) + "\n")
 
 
@@ -1041,17 +1638,19 @@ def _try_compile(extra_flags: list[str] | None = None) -> subprocess.CompletedPr
     return run_cmd(cmd, cwd=CLONE_DIR)
 
 
-def step_compile() -> str:
+def step_compile(*, emit_phase: bool = True) -> str:
     """Returns 'success', 'repaired', or 'failed'. Tries multiple repo sources and build strategies."""
-    ui.phase(5, "Compiling & installing driver")
+    global _preserve_build_dir
+    if emit_phase:
+        ui.phase(5, "Compiling & installing driver")
     ui.step_header("Step 5 · Compiling & installing driver")
     ui.fox("working")
 
     for idx, repo_url in enumerate(REPO_URLS):
         repo_name = f"{repo_url.split('/')[-2]}/{repo_url.split('/')[-1]}"
         if idx > 0:
-            ui.warn(f"Trying fallback driver repository ({idx+1}/{len(REPO_URLS)}): {repo_name}")
-            c_res = step_clone(repo_url)
+            ui.warn(f"Trying fallback driver repository ({idx + 1}/{len(REPO_URLS)}): {repo_name}")
+            c_res = step_clone(repo_url, emit_phase=False)
             if c_res == "failed":
                 continue
 
@@ -1062,31 +1661,32 @@ def step_compile() -> str:
         _patch_makefile_includes()
         _apply_kernel_7_patches()
 
-        # ── Strategy 1: DKMS registration (dkms-install.sh / make dkms-install) ──
+        # ── Strategy 1: DKMS script (dkms-install.sh) ──
         dkms_script = os.path.join(CLONE_DIR, "dkms-install.sh")
         if os.path.isfile(dkms_script):
-            ui.info(f"Strategy 1: Install [{repo_name}] via DKMS (dkms-install.sh)")
+            ui.info(f"Strategy 1: Install [{repo_name}] via DKMS script (dkms-install.sh)")
             with SpinnerContext("Running ./dkms-install.sh", spinner="bouncingBall"):
                 os.chmod(dkms_script, 0o755)
                 res_dkms = run_cmd(["./dkms-install.sh"], cwd=CLONE_DIR)
             if res_dkms.returncode == 0:
                 ui.success(f"DKMS installation succeeded with {repo_name} (Strategy 1)")
                 run_cmd(["depmod", "-a"])
-                return "repaired"
+                return "success" if idx == 0 else "repaired"
+            ui.warn(f"Strategy 1 (dkms-install.sh) failed for {repo_name} — trying Strategy 2")
 
-        # ── Strategy 2: make with ccflags-y and subdir-ccflags-y ──
+        # ── Strategy 2: make with absolute include flags ──
         ui.info(f"Strategy 2: Compile [{repo_name}] with absolute include flags")
         with SpinnerContext("Running make with absolute include paths", spinner="bouncingBall"):
             result = _try_compile()
 
         if result.returncode == 0:
             ui.success(f"Compilation succeeded with {repo_name} (Strategy 2)")
-            inst_res = _do_make_install()
+            inst_res = _do_make_install("success" if idx == 0 else "repaired")
             if inst_res in ("success", "repaired"):
                 return inst_res
 
-        # ── Strategy 2: make clean + retry with CFLAGS_MODULE ──
-        ui.warn(f"Strategy 1 failed for {repo_name} — trying Strategy 2")
+        # ── Strategy 3: make clean + retry with CFLAGS_MODULE ──
+        ui.warn(f"Strategy 2 failed for {repo_name} — trying Strategy 3 (CFLAGS_MODULE)")
         ui.dna_helix("Cleaning build and retrying with CFLAGS_MODULE")
 
         with SpinnerContext("Running make clean", spinner="toggle"):
@@ -1094,18 +1694,18 @@ def step_compile() -> str:
 
         _copy_headers_to_all_subdirs()
 
-        ui.info(f"Strategy 2: Compile [{repo_name}] with CFLAGS_MODULE")
+        ui.info(f"Strategy 3: Compile [{repo_name}] with CFLAGS_MODULE")
         with SpinnerContext("Recompiling with CFLAGS_MODULE", spinner="bouncingBall"):
             result = _try_compile([f"CFLAGS_MODULE=-I{include_dir} -I{CLONE_DIR}/core"])
 
         if result.returncode == 0:
-            ui.repair(f"Compilation succeeded with {repo_name} (Strategy 2 — CFLAGS_MODULE)")
+            ui.repair(f"Compilation succeeded with {repo_name} (Strategy 3 — CFLAGS_MODULE)")
             inst_res = _do_make_install("repaired")
             if inst_res in ("success", "repaired"):
                 return inst_res
 
-        # ── Strategy 3: DKMS install ──
-        ui.warn(f"Strategy 2 failed for {repo_name} — trying Strategy 3 (DKMS)")
+        # ── Strategy 4: make dkms-install ──
+        ui.warn(f"Strategy 3 failed for {repo_name} — trying Strategy 4 (make dkms-install)")
         ui.dna_helix("Attempting DKMS installation")
 
         with SpinnerContext("Running make clean", spinner="toggle"):
@@ -1115,9 +1715,11 @@ def step_compile() -> str:
             result = run_cmd(["make", "dkms-install"], cwd=CLONE_DIR)
 
         if result.returncode == 0:
-            ui.repair(f"DKMS installation succeeded with {repo_name} (Strategy 3)")
+            ui.repair(f"DKMS installation succeeded with {repo_name} (Strategy 4)")
+            run_cmd(["depmod", "-a"])
             return "repaired"
 
+    _preserve_build_dir = True
     ui.error("All driver repositories and compilation strategies failed")
     return "failed"
 
@@ -1134,11 +1736,10 @@ def _do_make_install(status: str = "success") -> str:
     ui.warn("make install failed — attempting auto-repair file copy")
     ui.dna_helix("Locating compiled kernel module file (.ko)")
 
-    # Find ANY .ko file compiled inside CLONE_DIR
-    ko_files = []
+    ko_files: list[str] = []
     for root, _, files in os.walk(CLONE_DIR):
         for f in files:
-            if f.endswith(".ko") or f.endswith(".ko.xz") or f.endswith(".ko.zst") or ".ko." in f:
+            if f.endswith(KO_SUFFIXES):
                 ko_files.append(os.path.join(root, f))
 
     if not ko_files:
@@ -1146,14 +1747,13 @@ def _do_make_install(status: str = "success") -> str:
         run_cmd(["make", "modules"], cwd=CLONE_DIR)
         for root, _, files in os.walk(CLONE_DIR):
             for f in files:
-                if f.endswith(".ko") or f.endswith(".ko.xz") or f.endswith(".ko.zst") or ".ko." in f:
+                if f.endswith(KO_SUFFIXES):
                     ko_files.append(os.path.join(root, f))
 
     kernel = get_kernel_release()
 
-    # Fallback: check if module already exists in system module tree
     if not ko_files:
-        existing = glob.glob(f"/lib/modules/{kernel}/**/8188eu.ko*", recursive=True) + glob.glob(f"/lib/modules/{kernel}/**/r8188eu.ko*", recursive=True)
+        existing = _find_custom_ko_files(kernel)
         if existing:
             ui.repair(f"Module file already exists in kernel tree → {existing[0]}")
             run_cmd(["depmod", "-a"])
@@ -1203,12 +1803,13 @@ def step_load_module() -> str:
     ui.warn("modprobe failed — trying insmod directly")
     ui.dna_helix("Searching for compiled module file")
 
-    # Find the .ko file
-    ko_candidates = (
-        glob.glob(f"/lib/modules/{get_kernel_release()}/kernel/drivers/net/wireless/8188eu.ko*")
-        + glob.glob(os.path.join(CLONE_DIR, "8188eu.ko"))
-        + glob.glob(os.path.join(CLONE_DIR, "8188eu.ko.xz"))
-    )
+    # Find the .ko file across the full module tree (including updates/dkms) and CLONE_DIR
+    clone_candidates = [
+        p for suffix in KO_SUFFIXES
+        for p in glob.glob(os.path.join(CLONE_DIR, f"8188eu{suffix}"))
+    ]
+    ko_candidates = list(dict.fromkeys(_find_custom_ko_files(get_kernel_release()) + clone_candidates))
+    ko_candidates.sort(key=lambda p: (0 if p.endswith(".ko") else 1, p))
 
     for ko_file in ko_candidates:
         ui.info(f"Trying insmod {ko_file}")
@@ -1221,36 +1822,35 @@ def step_load_module() -> str:
     return "repaired"  # not fatal; reboot will fix it
 
 
-def print_wifite_diagnostic_guide(iface: str = "wlan0") -> None:
+def print_wifite_diagnostic_guide(iface: str | None = None) -> None:
     """Print troubleshooting guide for wifite scanning & VM USB passthrough."""
-    if RICH_AVAILABLE and IS_TTY:
-        console = Console()
-        console.print()
-        console.print(Panel(
+    target_iface = iface or _detect_wireless_interfaces()[0]
+    safe_iface = _esc(target_iface)
+    if isinstance(ui, RichPrinter):
+        ui.panel(
             f"[bold bright_green]✦ How to run Wifite with RTL8188EUS:[/bold bright_green]\n\n"
             f"[bold white]1. Always kill interfering processes first:[/bold white]\n"
             f"   [bright_cyan]sudo airmon-ng check kill[/bright_cyan]\n\n"
             f"[bold white]2. Run Wifite directly specifying your interface:[/bold white]\n"
-            f"   [bright_cyan]sudo wifite -i {iface}[/bright_cyan]  [dim]or[/dim]  [bright_cyan]sudo wifite --kill[/bright_cyan]\n\n"
+            f"   [bright_cyan]sudo wifite -i {safe_iface}[/bright_cyan]  [dim]or[/dim]  [bright_cyan]sudo wifite --kill[/bright_cyan]\n\n"
             f"[bold white]3. Test scanning with airodump-ng:[/bold white]\n"
-            f"   [bright_cyan]sudo airodump-ng {iface}[/bright_cyan]\n\n"
+            f"   [bright_cyan]sudo airodump-ng {safe_iface}[/bright_cyan]\n\n"
             f"[bold yellow]⚠ IMPORTANT FOR VIRTUAL MACHINE USERS (VMware / VirtualBox):[/bold yellow]\n"
             f"[dim]If wifite/airodump-ng is NOT listing nearby Wi-Fi networks:[/dim]\n"
             f"  • Ensure your TP-Link TL-WN722N USB adapter is connected to the [bold white]Kali Linux VM[/bold white] (VM -> Removable Devices -> Realtek RTL8188EUS -> Connect), NOT Windows!\n"
             f"  • Set VM USB Controller setting to [bold white]USB 2.0 or USB 3.0[/bold white].",
             title="[bold bright_magenta]🔍 Wifite & Airodump Scanning Fix Guide[/bold bright_magenta]",
             border_style="bright_cyan",
-            padding=(1, 2)
-        ))
+            padding=(1, 2),
+        )
     else:
-        print("\n" + "=" * 60)
-        print(" Wifite & Airodump Scanning Fix Guide")
-        print("=" * 60)
-        print(f"1. Kill interfering processes: sudo airmon-ng check kill")
-        print(f"2. Run Wifite: sudo wifite -i {iface} --kill")
-        print(f"3. Test scanning: sudo airodump-ng {iface}")
-        print("4. VM Users: Pass through TP-Link USB to Kali VM in USB settings!")
-        print("=" * 60)
+        ui.panel(
+            f"1. Kill interfering processes: sudo airmon-ng check kill\n"
+            f"2. Run Wifite: sudo wifite -i {target_iface} --kill\n"
+            f"3. Test scanning: sudo airodump-ng {target_iface}\n"
+            f"4. VM Users: Pass through TP-Link USB to Kali VM in USB settings!",
+            title="Wifite & Airodump Scanning Fix Guide",
+        )
 
 
 def run_monitor_fix() -> None:
@@ -1264,29 +1864,7 @@ def run_monitor_fix() -> None:
             run_cmd(["pkill", "-f", "NetworkManager|wpa_supplicant|dhclient"])
     ui.success("Interfering processes killed (NetworkManager, wpa_supplicant)")
 
-    # Detect wireless interfaces using iw, iwconfig, or /sys/class/net/
-    ifaces = []
-    try:
-        if shutil.which("iw"):
-            r = run_cmd(["iw", "dev"])
-            for line in (r.stdout or "").splitlines():
-                if "Interface" in line:
-                    ifaces.append(line.split()[-1])
-        if not ifaces and shutil.which("iwconfig"):
-            r = run_cmd(["iwconfig"])
-            for line in (r.stdout or "").splitlines():
-                if line and not line.startswith(" ") and "no wireless" not in line:
-                    ifaces.append(line.split()[0])
-        if not ifaces and os.path.exists("/sys/class/net"):
-            for entry in os.listdir("/sys/class/net"):
-                if os.path.exists(f"/sys/class/net/{entry}/wireless") or entry.startswith("wlan"):
-                    ifaces.append(entry)
-    except Exception:
-        pass
-
-    if not ifaces:
-        ifaces = ["wlan0"]
-
+    ifaces = _detect_wireless_interfaces()
     target_iface = ifaces[0]
     ui.info(f"Targeting wireless interface: {target_iface}")
 
@@ -1314,142 +1892,200 @@ def run_monitor_fix() -> None:
     print_wifite_diagnostic_guide(target_iface)
 
 
-def print_monitor_mode_instructions() -> None:
+def print_monitor_mode_instructions(iface: str | None = None) -> None:
     """Print Monitor Mode & Packet Injection Walkthrough Banner."""
-    if RICH_AVAILABLE and IS_TTY:
-        console = Console()
-        console.print()
-        console.print(Panel(
-            "[bold white]1. Identify wireless interface name:[/bold white]\n"
-            "   [bold bright_cyan]iwconfig[/bold bright_cyan]\n\n"
-            "[bold white]2. Kill conflicting processes & set monitor mode:[/bold white]\n"
-            "   [bold bright_cyan]sudo ifconfig wlan0 down[/bold bright_cyan]\n"
-            "   [bold bright_cyan]sudo airmon-ng check kill[/bold bright_cyan]\n"
-            "   [bold bright_cyan]sudo iwconfig wlan0 mode monitor[/bold bright_cyan]\n"
-            "   [bold bright_cyan]sudo ifconfig wlan0 up[/bold bright_cyan]\n\n"
-            "[bold white]3. Verify monitor mode (look for Mode:Monitor):[/bold white]\n"
-            "   [bold bright_cyan]iwconfig[/bold bright_cyan]\n\n"
-            "[bold white]4. Test packet injection:[/bold white]\n"
-            "   [bold bright_cyan]sudo aireplay-ng --test wlan0[/bold bright_cyan]",
-            title="[bold bright_magenta]📡 Step 5: Enable Monitor Mode & Test Injection[/bold bright_magenta]",
+    target_iface = iface or _detect_wireless_interfaces()[0]
+    safe_iface = _esc(target_iface)
+    if isinstance(ui, RichPrinter):
+        ui.panel(
+            f"[bold white]1. Identify wireless interface name:[/bold white]\n"
+            f"   [bold bright_cyan]iw dev[/bold bright_cyan]\n\n"
+            f"[bold white]2. Kill conflicting processes & set monitor mode:[/bold white]\n"
+            f"   [bold bright_cyan]sudo airmon-ng check kill[/bold bright_cyan]\n"
+            f"   [bold bright_cyan]sudo ip link set {safe_iface} down[/bold bright_cyan]\n"
+            f"   [bold bright_cyan]sudo iw dev {safe_iface} set type monitor[/bold bright_cyan]\n"
+            f"   [bold bright_cyan]sudo ip link set {safe_iface} up[/bold bright_cyan]\n"
+            f"   [dim](Legacy fallback: ifconfig {safe_iface} down && iwconfig {safe_iface} mode monitor && ifconfig {safe_iface} up)[/dim]\n\n"
+            f"[bold white]3. Verify monitor mode (look for 'type monitor'):[/bold white]\n"
+            f"   [bold bright_cyan]iw dev {safe_iface} info[/bold bright_cyan]\n\n"
+            f"[bold white]4. Test packet injection:[/bold white]\n"
+            f"   [bold bright_cyan]sudo aireplay-ng --test {safe_iface}[/bold bright_cyan]",
+            title="[bold bright_magenta]📡 Enable Monitor Mode & Test Injection[/bold bright_magenta]",
             border_style="bright_cyan",
-            padding=(1, 2)
-        ))
+            padding=(1, 2),
+        )
     else:
-        print("\n" + "=" * 60)
-        print(" Step 5: Enable Monitor Mode & Test Injection")
-        print("=" * 60)
-        print("1. Identify wireless interface: iwconfig")
-        print("2. Set monitor mode (assuming wlan0):")
-        print("   sudo ifconfig wlan0 down")
-        print("   sudo airmon-ng check kill")
-        print("   sudo iwconfig wlan0 mode monitor")
-        print("   sudo ifconfig wlan0 up")
-        print("3. Verify monitor mode: iwconfig")
-        print("4. Test packet injection: sudo aireplay-ng --test wlan0")
-        print("=" * 60)
+        ui.panel(
+            f"1. Identify wireless interface: iw dev\n"
+            f"2. Set monitor mode ({target_iface}):\n"
+            f"   sudo airmon-ng check kill\n"
+            f"   sudo ip link set {target_iface} down\n"
+            f"   sudo iw dev {target_iface} set type monitor\n"
+            f"   sudo ip link set {target_iface} up\n"
+            f"   (Legacy fallback: ifconfig/iwconfig)\n"
+            f"3. Verify monitor mode: iw dev {target_iface} info\n"
+            f"4. Test packet injection: sudo aireplay-ng --test {target_iface}",
+            title="Enable Monitor Mode & Test Injection",
+        )
 
 
 def cleanup_post_installation() -> None:
-    """Auto-clean temporary clone directories and unwanted build files after successful driver installation."""
+    """Auto-clean temporary clone directories and build caches after successful installation."""
     ui.info("Running post-installation self-cleaning...")
-    cleanup_paths = [
+    cleanup_paths = list(dict.fromkeys([
         CLONE_DIR,
         "/usr/src/rtl8188eus",
         "/tmp/rtl8188eus",
         "/tmp/8188eu",
-    ]
+    ]))
     cleaned = 0
     for p in cleanup_paths:
         if os.path.exists(p):
             try:
                 shutil.rmtree(p, ignore_errors=True)
                 cleaned += 1
-            except Exception:
+            except OSError:
                 pass
 
     if cleaned > 0:
-        ui.success("Self-Cleaning complete — removed temporary build files & installer caches! 🧹")
+        ui.success("Self-Cleaning complete — removed temporary build files (KALI-FOX folder preserved)! 🧹")
 
 
-def cleanup_installer_dir() -> None:
-    """Remove the KALI-FOX installer directory itself after completion.
-
-    When the script runs as root (sudo), git operations create root-owned files
-    inside .git/ that the regular user cannot delete. This function cleans up
-    the entire installer directory since it's no longer needed after install/health-check.
-    On Linux, deleting a running script's files is safe — the process continues from memory.
-    """
-    script_path = os.path.abspath(__file__)
-    script_dir = os.path.dirname(script_path)
-
-    # Safety: only delete if this looks like a KALI-FOX clone (has our script + .git)
-    if not os.path.isfile(os.path.join(script_dir, "install_rtl8188eus.py")):
-        return
-    if not os.path.isdir(os.path.join(script_dir, ".git")):
-        return
-    # Extra safety: don't delete if we're in / or /home or /root directly
-    if script_dir in ("/", "/home", "/root", os.path.expanduser("~")):
-        return
-
-    ui.wipe_transition("🧹 INSTALLER SELF-CLEANUP")
-    ui.info(f"Removing installer directory: {script_dir}")
-    ui.info("(The driver is installed system-wide — this folder is no longer needed)")
-
+def _git_owner_user(script_dir: str) -> str | None:
+    """Return the non-root username owning script_dir/.git when running as root."""
+    if not hasattr(os, "geteuid") or os.geteuid() != 0:
+        return None
+    git_dir = os.path.join(script_dir, ".git")
     try:
-        shutil.rmtree(script_dir, ignore_errors=False)
-        ui.success(f"Cleaned up {script_dir} — folder removed! 🧹")
-    except Exception as exc:
-        # Fallback: try with subprocess as root (we're already root)
+        uid = os.stat(git_dir).st_uid
+    except OSError:
+        return None
+    if uid == 0:
+        return None
+    if pwd is not None:
         try:
-            subprocess.run(["rm", "-rf", script_dir], check=True)
-            ui.success(f"Cleaned up {script_dir} — folder removed! 🧹")
-        except Exception:
-            ui.warn(f"Could not fully remove {script_dir}: {exc}")
-            ui.info(f"You can remove it manually: sudo rm -rf {script_dir}")
+            return pwd.getpwuid(uid).pw_name
+        except KeyError:
+            pass
+    sudo_user = os.environ.get("SUDO_USER")
+    if sudo_user and sudo_user != "root":
+        return sudo_user
+    return None
+
+
+def _git_cmd(script_dir: str, *args: str) -> list[str]:
+    """Build a git command anchored to script_dir, dropping privileges to .git's owner under sudo."""
+    owner = _git_owner_user(script_dir)
+    if owner:
+        return ["sudo", "-u", owner, "git", "-C", script_dir, *args]
+    return ["git", "-C", script_dir, *args]
 
 
 def check_self_update() -> None:
-    """If running inside a git repository, automatically update to latest origin/master if behind."""
-    if os.path.isdir(".git") and "--no-update" not in sys.argv:
+    """Fast-forward KALI-FOX from origin/master while preserving .git ownership and local edits."""
+    if "--no-update" in sys.argv or PREVIEW_MODE or os.environ.get("KALI_FOX_UPDATED") == "1":
+        return
+
+    script_dir = os.path.dirname(os.path.realpath(__file__))
+    if not os.path.isdir(os.path.join(script_dir, ".git")):
+        return
+
+    git_env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    try:
+        status_r = subprocess.run(
+            _git_cmd(script_dir, "status", "--porcelain", "--untracked-files=no"),
+            stdin=subprocess.DEVNULL,
+            env=git_env,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if status_r.returncode != 0:
+            detail = (status_r.stderr or "").strip()
+            ui.warn(f"Self-Update skipped: unable to inspect git status{f' ({detail})' if detail else ''}.")
+            return
+        if status_r.stdout.strip():
+            ui.warn("Self-Update skipped: tracked files have local edits.")
+            return
+
+        fetch_r = subprocess.run(
+            _git_cmd(script_dir, "fetch", "origin", "master"),
+            stdin=subprocess.DEVNULL,
+            env=git_env,
+            capture_output=True,
+            text=True,
+            timeout=8,
+        )
+        if fetch_r.returncode != 0:
+            detail = (fetch_r.stderr or "").strip()
+            ui.warn(f"Self-Update skipped: git fetch failed{f' ({detail})' if detail else ''}.")
+            return
+
+        count_r = subprocess.run(
+            _git_cmd(script_dir, "rev-list", "HEAD..origin/master", "--count"),
+            stdin=subprocess.DEVNULL,
+            env=git_env,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if count_r.returncode != 0:
+            detail = (count_r.stderr or "").strip()
+            ui.warn(f"Self-Update skipped: unable to check upstream commits{f' ({detail})' if detail else ''}.")
+            return
+
         try:
-            r = subprocess.run(["git", "fetch", "origin", "master"], capture_output=True, text=True, timeout=8)
-            if r.returncode == 0:
-                log_check = subprocess.run(["git", "rev-list", "HEAD..origin/master", "--count"], capture_output=True, text=True, timeout=5)
-                behind_count = int(log_check.stdout.strip() or "0")
-                if behind_count > 0:
-                    ui.info(f"Self-Update: New version detected ({behind_count} commit(s) behind origin/master).")
-                    ui.dna_helix("Syncing latest code from GitHub")
-                    subprocess.run(["git", "reset", "--hard", "origin/master"], capture_output=True, text=True)
-                    ui.success("Self-Update successful! Restarting script...")
-                    time.sleep(1)
-                    os.execv(sys.executable, [sys.executable] + sys.argv)
-        except Exception:
-            pass
+            behind_count = int(count_r.stdout.strip() or "0")
+        except ValueError:
+            ui.warn("Self-Update skipped: unexpected commit count from git.")
+            return
+
+        if behind_count > 0:
+            ui.info(f"Self-Update: New version detected ({behind_count} commit(s) behind origin/master).")
+            ui.dna_helix("Syncing latest code from GitHub")
+            merge_r = subprocess.run(
+                _git_cmd(script_dir, "merge", "--ff-only", "origin/master"),
+                stdin=subprocess.DEVNULL,
+                env=git_env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            if merge_r.returncode != 0:
+                detail = (merge_r.stderr or merge_r.stdout or "").strip()
+                ui.warn(f"Self-Update skipped: fast-forward merge failed{f' ({detail})' if detail else ''}.")
+                return
+
+            ui.success("Self-Update successful! Restarting script...")
+            _anim_sleep(1.0)
+            os.environ["KALI_FOX_UPDATED"] = "1"
+            os.execv(sys.executable, [sys.executable, os.path.realpath(__file__), *sys.argv[1:]])
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        ui.warn(f"Self-Update skipped: {exc}")
 
 # ── Health Check / Verification Mode ─────────────────────────────────────────
 
+def _dkms_line_matches(line: str) -> bool:
+    return bool(re.search(r"(?<![A-Za-z0-9_])(rtl8188eus|8188eu)(?![A-Za-z0-9_])", line))
+
+
 def is_driver_installed() -> bool:
-    """Detect if the RTL8188EUS driver is already installed on this system."""
+    """Detect if the custom RTL8188EUS (8188eu) driver is already installed."""
     kernel = get_kernel_release()
 
-    # Check 1: Module file exists in kernel tree
-    ko_paths = (
-        glob.glob(f"/lib/modules/{kernel}/**/8188eu.ko*", recursive=True)
-        + glob.glob(f"/lib/modules/{kernel}/**/r8188eu.ko*", recursive=True)
-    )
-    if ko_paths:
+    # Check 1: Custom 8188eu.ko* module file exists (ignores conflicting stock r8188eu.ko*)
+    if _find_custom_ko_files(kernel):
         return True
 
-    # Check 2: Module is currently loaded
-    lsmod = run_cmd(["lsmod"])
-    if "8188eu" in (lsmod.stdout or ""):
+    # Check 2: Custom 8188eu module is currently loaded (exact token match)
+    if _is_module_loaded("8188eu"):
         return True
 
-    # Check 3: DKMS shows installed
+    # Check 3: DKMS shows rtl8188eus / 8188eu installed on the same line
     dkms_status = run_cmd(["dkms", "status"])
-    if "rtl8188eus" in (dkms_status.stdout or "") and "installed" in (dkms_status.stdout or "").lower():
-        return True
+    for line in (dkms_status.stdout or "").splitlines():
+        if _dkms_line_matches(line) and "installed" in line.lower():
+            return True
 
     return False
 
@@ -1463,50 +2099,37 @@ def _hc_check_kernel_headers() -> tuple[str, bool, str]:
 
 
 def _hc_check_blacklist() -> tuple[str, bool, str]:
-    """Check blacklist configuration."""
+    """Check blacklist configuration for uncommented directives."""
     if not os.path.isfile(BLACKLIST_FILE):
         return ("Blacklist configuration", False, BLACKLIST_FILE)
     try:
-        with open(BLACKLIST_FILE, "r") as fh:
+        with open(BLACKLIST_FILE, "r", encoding="utf-8", errors="ignore") as fh:
             content = fh.read()
-        has_r8188eu = "blacklist r8188eu" in content
-        has_rtl8xxxu = "blacklist rtl8xxxu" in content
-        return ("Blacklist configuration", has_r8188eu and has_rtl8xxxu, BLACKLIST_FILE)
+        has_all = all(_blacklist_entry_present(content, mod) for mod in BLACKLIST_MODULES)
+        return ("Blacklist configuration", has_all, BLACKLIST_FILE)
     except OSError:
         return ("Blacklist configuration", False, BLACKLIST_FILE)
 
 
 def _hc_check_module_file() -> tuple[str, bool, str]:
-    """Check if .ko module file exists."""
+    """Check if custom 8188eu .ko module file exists."""
     kernel = get_kernel_release()
-    ko_paths = (
-        glob.glob(f"/lib/modules/{kernel}/**/8188eu.ko*", recursive=True)
-        + glob.glob(f"/lib/modules/{kernel}/**/r8188eu.ko*", recursive=True)
-    )
+    ko_paths = _find_custom_ko_files(kernel)
     if ko_paths:
         return ("Driver module file (.ko)", True, ko_paths[0])
     return ("Driver module file (.ko)", False, f"/lib/modules/{kernel}/")
 
 
 def _hc_check_module_loaded() -> tuple[str, bool, str]:
-    """Check if 8188eu module is currently loaded."""
-    lsmod = run_cmd(["lsmod"])
-    loaded = "8188eu" in (lsmod.stdout or "")
+    """Check if custom 8188eu module is currently loaded."""
+    loaded = _is_module_loaded("8188eu")
     return ("Driver module loaded in kernel", loaded, "8188eu")
 
 
 def _hc_check_conflicting_modules() -> tuple[str, bool, str]:
     """Check that conflicting modules are NOT loaded."""
-    lsmod = run_cmd(["lsmod"])
-    stdout = lsmod.stdout or ""
-    r8188_loaded = "r8188eu" in stdout and "8188eu " not in stdout.replace("r8188eu", "")
-    # More precise: check if r8188eu or rtl8xxxu appear as module names
-    conflict = False
-    for line in stdout.splitlines():
-        parts = line.split()
-        if parts and parts[0] in ("r8188eu", "rtl8xxxu"):
-            conflict = True
-            break
+    stdout = run_cmd(["lsmod"]).stdout or ""
+    conflict = _is_module_loaded("r8188eu", stdout) or _is_module_loaded("rtl8xxxu", stdout)
     return ("No conflicting modules loaded", not conflict, "r8188eu / rtl8xxxu")
 
 
@@ -1515,9 +2138,9 @@ def _hc_check_dkms() -> tuple[str, bool, str]:
     if not shutil.which("dkms"):
         return ("DKMS registration", False, "dkms not installed")
     result = run_cmd(["dkms", "status"])
-    stdout = result.stdout or ""
-    if "rtl8188eus" in stdout or "8188eu" in stdout:
-        if "installed" in stdout.lower():
+    matched_lines = [line for line in (result.stdout or "").splitlines() if _dkms_line_matches(line)]
+    if matched_lines:
+        if any("installed" in line.lower() for line in matched_lines):
             return ("DKMS registration", True, "installed")
         return ("DKMS registration", False, "registered but not installed")
     return ("DKMS registration", False, "not registered")
@@ -1556,8 +2179,9 @@ def _hc_check_network_tools() -> tuple[str, bool, str]:
     return ("Network tools (aircrack-ng, iw)", True, "all present")
 
 
-def _heal_issue(check_name: str, detail: str) -> bool:
-    """Attempt to auto-heal a failed health check. Returns True if healed."""
+def _heal_issue(check_name: str, detail: str) -> bool:  # noqa: ARG001
+    """Attempt to auto-heal a failed health check. Returns True only if fix succeeded."""
+    global _preserve_build_dir
     ui.dna_helix(f"Auto-healing: {check_name}")
 
     if "Kernel headers" in check_name:
@@ -1568,40 +2192,47 @@ def _heal_issue(check_name: str, detail: str) -> bool:
 
     if "Blacklist" in check_name:
         try:
-            os.makedirs(os.path.dirname(BLACKLIST_FILE), exist_ok=True)
-            with open(BLACKLIST_FILE, "w") as fh:
-                fh.write("blacklist r8188eu\nblacklist rtl8xxxu\n")
-            ui.success(f"Rewrote {BLACKLIST_FILE}")
+            added = _ensure_blacklist_entries(BLACKLIST_MODULES)
+            if added:
+                ui.success(f"Appended {len(added)} rule(s) to {BLACKLIST_FILE}")
             return True
         except OSError:
             return False
 
     if "module file" in check_name.lower():
-        ui.info("Module file missing — triggering full reinstall...")
-        clone_res = step_clone()
+        ui.info("Module file missing — triggering reinstall...")
+        clone_res = step_clone(emit_phase=False)
         if clone_res == "failed":
+            _preserve_build_dir = True
             return False
-        compile_res = step_compile()
-        return compile_res != "failed"
+        compile_res = step_compile(emit_phase=False)
+        if compile_res == "failed":
+            _preserve_build_dir = True
+            return False
+        return True
 
     if "module loaded" in check_name.lower():
         with SpinnerContext("Loading 8188eu module", spinner="dots"):
             r = run_cmd(["modprobe", "8188eu"])
         if r.returncode != 0:
-            # Try depmod first then modprobe
             run_cmd(["depmod", "-a"])
             r = run_cmd(["modprobe", "8188eu"])
         return r.returncode == 0
 
     if "conflicting" in check_name.lower():
-        for mod in ["r8188eu", "rtl8xxxu"]:
-            run_cmd(["rmmod", mod])
-        return True
+        lsmod_out = run_cmd(["lsmod"]).stdout or ""
+        for mod in BLACKLIST_MODULES:
+            if _is_module_loaded(mod, lsmod_out):
+                r = run_cmd(["rmmod", mod])
+                if r.returncode != 0:
+                    run_cmd(["rmmod", "-f", mod])
+        post_out = run_cmd(["lsmod"]).stdout or ""
+        return not any(_is_module_loaded(m, post_out) for m in BLACKLIST_MODULES)
 
     if "DKMS" in check_name:
         with SpinnerContext("Re-registering with DKMS", spinner="dots"):
-            run_cmd(["dkms", "autoinstall"])
-        return True
+            r = run_cmd(["dkms", "autoinstall"])
+        return r.returncode == 0 and _hc_check_dkms()[1]
 
     if "depmod" in check_name.lower():
         r = run_cmd(["depmod", "-a"])
@@ -1611,9 +2242,9 @@ def _heal_issue(check_name: str, detail: str) -> bool:
         with SpinnerContext("Reloading driver module", spinner="dots"):
             run_cmd(["rmmod", "8188eu"])
             time.sleep(0.5)
-            run_cmd(["modprobe", "8188eu"])
-        time.sleep(1)
-        return True
+            r = run_cmd(["modprobe", "8188eu"])
+        time.sleep(1.0)
+        return r.returncode == 0 and _hc_check_interface()[1]
 
     if "Build tools" in check_name:
         with SpinnerContext("Installing build-essential and git", spinner="dots"):
@@ -1630,16 +2261,10 @@ def _heal_issue(check_name: str, detail: str) -> bool:
 
 def run_health_check() -> None:
     """Deep-scan the entire RTL8188EUS driver installation and auto-heal any issues."""
-
-    if RICH_AVAILABLE and IS_TTY:
-        Console().clear()
     ui.header("KALI-FOX")
 
-    # Health check mode banner
-    if RICH_AVAILABLE and IS_TTY:
-        console = Console()
-        console.print()
-        console.print(Panel(
+    if isinstance(ui, RichPrinter):
+        ui.panel(
             "[bold bright_green]Driver already detected on this system![/bold bright_green]\n\n"
             "[bold white]Entering [bold bright_cyan]🔍 Health Check Mode[/bold bright_cyan] — "
             "deep-scanning every configuration,[/bold white]\n"
@@ -1647,20 +2272,18 @@ def run_health_check() -> None:
             "[bold black on bright_green] ✦ Sit back — the fox will fix everything automatically. [/bold black on bright_green]",
             title="[bold black on bright_cyan] 🔍 HEALTH CHECK MODE [/bold black on bright_cyan]",
             border_style="bold bright_cyan",
-            box=box.DOUBLE,
             padding=(1, 2),
-        ))
+            double=True,
+        )
     else:
-        print("\n" + "=" * 60)
-        print("  🔍 HEALTH CHECK MODE")
-        print("  Driver already detected — scanning configuration...")
-        print("=" * 60)
+        ui.panel(
+            "Driver already detected — scanning configuration...",
+            title="🔍 HEALTH CHECK MODE",
+        )
 
     ui.wipe_transition("DEEP CONFIGURATION SCAN")
-    time.sleep(0.5)
 
-    # Run all checks
-    checks = [
+    checks: list[Callable[[], tuple[str, bool, str]]] = [
         _hc_check_kernel_headers,
         _hc_check_blacklist,
         _hc_check_module_file,
@@ -1673,49 +2296,32 @@ def run_health_check() -> None:
         _hc_check_network_tools,
     ]
 
-    scan_results: list[tuple[str, bool]] = []
-    failed_checks: list[tuple[str, str]] = []
+    raw_scan = ui.scan_sweep_live("🔍 Configuration Scan Results", checks)
+    scan_results = [(name, passed) for name, passed, _ in raw_scan]
+    failed_checks = [(name, detail) for name, passed, detail in raw_scan if not passed]
+    failed_names = {name for name, _ in failed_checks}
 
-    for check_fn in checks:
-        name, passed, detail = check_fn()
-        scan_results.append((name, passed))
-        if not passed:
-            failed_checks.append((name, detail))
-
-    # Show scan results with animated sweep
-    ui.scan_sweep("🔍 Configuration Scan Results", scan_results)
-
-    # Auto-heal any failures
+    healed = 0
     if failed_checks:
         ui.wipe_transition("⚡ AUTO-HEAL ENGINE")
         ui.info(f"Found {len(failed_checks)} issue(s) — engaging auto-heal...")
-        time.sleep(0.5)
+        _anim_sleep(0.4)
 
-        healed = 0
-        heal_results: list[tuple[str, str]] = []
         for name, detail in failed_checks:
-            success = _heal_issue(name, detail)
-            if success:
+            if _heal_issue(name, detail):
                 healed += 1
                 ui.success(f"Healed: {name}")
-                heal_results.append((name, "🔧 Healed"))
             else:
                 ui.warn(f"Could not heal: {name} ({detail})")
-                heal_results.append((name, "✗ Failed"))
-            time.sleep(0.3)
+            _anim_sleep(0.25)
 
-        # Re-scan after healing
+        ui.info(f"Auto-heal reported {healed}/{len(failed_checks)} issue(s) fixed.")
         ui.wipe_transition("🔄 VERIFICATION RE-SCAN")
-        time.sleep(0.5)
+        _anim_sleep(0.3)
 
-        rescan_results: list[tuple[str, bool]] = []
-        for check_fn in checks:
-            name, passed, _ = check_fn()
-            rescan_results.append((name, passed))
-
-        ui.scan_sweep("🔄 Post-Heal Verification", rescan_results)
-
-        still_failed = sum(1 for _, p in rescan_results if not p)
+        raw_rescan = ui.scan_sweep_live("🔄 Post-Heal Verification", checks)
+        final_results = [(name, passed) for name, passed, _ in raw_rescan]
+        still_failed = sum(1 for _, p in final_results if not p)
 
         if still_failed == 0:
             ui.success_burst("ALL ISSUES HEALED — SYSTEM HEALTHY!")
@@ -1727,168 +2333,207 @@ def run_health_check() -> None:
             ui.info("You may need to reboot or report an issue at:")
             ui.info("  https://github.com/cid-moosa/KALI-FOX/issues")
     else:
-        # Everything passed!
+        final_results = scan_results
         ui.success_burst("ALL CHECKS PASSED — SYSTEM HEALTHY!")
         ui.fox("happy")
         ui.pulse_text("Your RTL8188EUS driver installation is perfect — nothing to fix!")
 
-    # Show summary table
-    ui.summary([(name, "✓ Success" if passed else "✗ Failed") for name, passed in scan_results])
+    summary_rows = [
+        (name, "🔧 Repaired" if (passed and name in failed_names and healed > 0) else ("✓ Success" if passed else "✗ Failed"))
+        for name, passed in final_results
+    ]
+    ui.summary(summary_rows)
     print_monitor_mode_instructions()
-
-    # Self-cleanup: remove installer directory (root-owned files can't be deleted by user)
-    cleanup_installer_dir()
-
     sys.exit(0)
+
+
+def run_animation_preview() -> None:
+    """Safely showcase every finite animation with no root, update, cleanup, or reboot."""
+    ui.matrix_rain(lines=6)
+    ui.header("KALI-FOX", clear=IS_TTY)
+    ui.wipe_transition("ANIMATION PREVIEW MODE")
+    ui.model_banner()
+    ui.disclaimer()
+    ui.typewriter("  ▸ Mode:    Safe Animation Preview (zero system changes)")
+    ui.typewriter(f"  ▸ Fast:    {'enabled (0.35x)' if FAST_MODE else 'disabled (1.0x)'}")
+    ui.globe_spin("Previewing globe spin animation", duration=1.2)
+    ui.scan_sweep("🔍 Sample Health Check Sweep", [
+        ("Kernel headers installed", True),
+        ("Blacklist configuration", True),
+        ("Driver module file (.ko)", False),
+        ("No conflicting modules loaded", True),
+    ])
+    ui.dna_helix("Previewing sinusoidal double-helix")
+    ui.pulse_text("Previewing 7-frame glow pulse text")
+    ui.repair_animation("Previewing auto-repair animation", duration=1.0)
+    ui.phase(3, "Previewing Rich pipeline progress bar")
+    ui.summary([
+        ("Install dependencies", "✓ Success"),
+        ("Compile & install driver", "🔧 Repaired"),
+        ("Sample failed step", "✗ Failed"),
+    ])
+    ui.countdown_bar(3)
+    ui.success_burst("PREVIEW COMPLETE — ALL ANIMATIONS FINITE!")
+    for variant in ("working", "repair", "happy", "sad"):
+        ui.fox(variant)
 
 
 # ── Main ──────────────────────────────────────────────────────────────────────
 
 def main() -> None:
-    # Graceful Ctrl+C
-    signal.signal(signal.SIGINT, lambda *_: (ui.warn("\nInterrupted by user"), sys.exit(130)))
-    atexit.register(cleanup_clone_dir)
+    global _preserve_build_dir
 
-    if "--fix-monitor" in sys.argv or "-m" in sys.argv:
-        if check_root():
-            run_monitor_fix()
+    if PREVIEW_MODE:
+        run_animation_preview()
         sys.exit(0)
 
-    # ── Auto-Update Check ──
-    check_self_update()
+    _preserve_build_dir = False
+    atexit.register(cleanup_clone_dir)
 
-    # ── Matrix Rain Intro ──
-    if RICH_AVAILABLE and IS_TTY:
-        Console().clear()
-    ui.matrix_rain(lines=5)
+    try:
+        if "--fix-monitor" in sys.argv or "-m" in sys.argv:
+            if not check_root():
+                sys.exit(1)
+            run_monitor_fix()
+            sys.exit(0)
 
-    # ── Screen 1: Welcome & Specs Screen ──
-    ui.header("KALI-FOX")
-    ui.wipe_transition("SYSTEM INITIALIZING")
-    ui.model_banner()
-    ui.disclaimer()
+        # ── Auto-Update Check ──
+        check_self_update()
 
-    kernel = get_kernel_release()
-    python_ver = sys.version.split()[0]
-    rich_status = "available ✓" if RICH_AVAILABLE else "not installed"
+        # ── Matrix Rain Intro & Welcome Screen ──
+        ui.matrix_rain(lines=6)
+        ui.header("KALI-FOX")
+        ui.wipe_transition("SYSTEM INITIALIZING")
+        ui.model_banner()
+        ui.disclaimer()
 
-    ui.typewriter(f"  ▸ Kernel:  {kernel}")
-    ui.typewriter(f"  ▸ Python:  {python_ver}")
-    ui.typewriter(f"  ▸ Rich:    {rich_status}")
-    ui.typewriter(f"  ▸ Target:  RTL8188EUS (TL-WN722N V2/V3)")
-    ui.typewriter(f"  ▸ Mode:    Fully Automated · Self-Healing Multi-Phase Wizard")
+        kernel = get_kernel_release()
+        python_ver = sys.version.split()[0]
+        rich_status = "available ✓" if RICH_AVAILABLE else "not installed"
 
-    # Gate: root
-    if not check_root():
-        sys.exit(1)
+        ui.typewriter(f"  ▸ Kernel:  {kernel}")
+        ui.typewriter(f"  ▸ Python:  {python_ver}")
+        ui.typewriter(f"  ▸ Rich:    {rich_status}")
+        ui.typewriter("  ▸ Target:  RTL8188EUS (TL-WN722N V2/V3)")
+        ui.typewriter("  ▸ Mode:    Fully Automated · Self-Healing Multi-Phase Wizard")
 
-    ui.pulse_text("Running as root — full access granted ⚡")
-    time.sleep(1.0)
+        # Gate: root
+        if not check_root():
+            sys.exit(1)
 
-    # ── Health Check Detection ──
-    # If driver is already installed, enter verification mode instead of reinstalling
-    if is_driver_installed() and "--force-install" not in sys.argv:
-        ui.wipe_transition("DRIVER DETECTED — ENTERING HEALTH CHECK")
-        time.sleep(0.5)
-        run_health_check()
-        return  # run_health_check calls sys.exit
+        ui.pulse_text("Running as root — full access granted ⚡")
+        _anim_sleep(0.6)
 
-    # ── Screen 2: Installation Wizard Dashboard ──
-    if RICH_AVAILABLE and IS_TTY:
-        Console().clear()
-    ui.wipe_transition("🦊 DRIVER INSTALLATION WIZARD")
+        # ── Health Check Detection ──
+        if "--force-install" not in sys.argv and is_driver_installed():
+            ui.info("Existing RTL8188EUS driver detected — entering Health Check Mode...")
+            _anim_sleep(0.4)
+            run_health_check()
+            return
 
-    if RICH_AVAILABLE and IS_TTY:
-        Console().print(Rule("[bold bright_cyan]🦊 Phase 2: Driver Installation Wizard[/bold bright_cyan]", style="bright_magenta"))
-        Console().print()
+        # ── Installation Wizard Dashboard ──
+        ui.clear()
+        ui.wipe_transition("🦊 DRIVER INSTALLATION WIZARD")
 
-    results: list[tuple[str, str]] = []
-    steps: list[tuple[str, callable]] = [
-        ("Install dependencies", step_install_dependencies),
-        ("Unload conflicting module", step_unload_module),
-        ("Blacklist r8188eu", step_blacklist),
-        ("Clone driver repository", step_clone),
-        ("Compile & install driver", step_compile),
-        ("Load new kernel module", step_load_module),
-    ]
+        results: list[tuple[str, str]] = []
+        steps: list[tuple[str, Callable[[], str]]] = [
+            ("Install dependencies", step_install_dependencies),
+            ("Unload conflicting module", step_unload_module),
+            ("Blacklist r8188eu", step_blacklist),
+            ("Clone driver repository", step_clone),
+            ("Compile & install driver", step_compile),
+            ("Load new kernel module", step_load_module),
+        ]
 
-    for idx, (label, step_fn) in enumerate(steps):
-        ui.wipe_transition(f"PHASE {idx + 1}/{len(steps)}: {label.upper()}")
-        status = step_fn()
+        for label, step_fn in steps:
+            status = step_fn()
 
-        if status == "success":
-            results.append((label, "✓ Success"))
-            ui.pulse_text(f"{label} — completed successfully")
-        elif status == "repaired":
-            results.append((label, "🔧 Repaired"))
-            ui.pulse_text(f"{label} — auto-repaired and verified")
+            if status == "success":
+                results.append((label, "✓ Success"))
+                ui.pulse_text(f"{label} — completed successfully")
+            elif status == "repaired":
+                results.append((label, "🔧 Repaired"))
+                ui.pulse_text(f"{label} — auto-repaired and verified")
+            else:
+                _preserve_build_dir = True
+                results.append((label, "✗ Failed"))
+                ui.error(f"Step '{label}' failed even after auto-repair — aborting.")
+                break
+
+        # ── Completion & Summary Screen ──
+        any_failed = any("Failed" in s for _, s in results)
+        any_repaired = any("Repair" in s for _, s in results)
+
+        _anim_sleep(0.4)
+        if not any_failed:
+            ui.clear()
+        ui.rule("🏁 Final Installation Summary")
+        ui.summary(results)
+
+        if not any_failed:
+            if any_repaired:
+                ui.success_burst("INSTALLATION COMPLETE — AUTO-REPAIRED!")
+            else:
+                ui.success_burst("INSTALLATION COMPLETE — ZERO ERRORS!")
+
+            ui.fox("happy")
+            ui.pulse_text("Your RTL8188EUS driver is now installed and ready! 🦊")
+
+            cleanup_post_installation()
+            print_wifite_diagnostic_guide()
+
+            # Auto-reboot countdown with animated bar (never unwarned reboot in plain/non-TTY mode)
+            ui.wipe_transition("⚡ REBOOT COUNTDOWN")
+            if not IS_TTY:
+                ui.info("Auto-reboot skipped (plain/non-TTY mode) — please reboot manually to load the new driver.")
+            else:
+                if isinstance(ui, RichPrinter):
+                    ui.console.print()
+                    ui.console.print("  [bold bright_yellow]⚡ A reboot is recommended to load the new driver.[/bold bright_yellow]")
+                    ui.console.print("  [dim]The system will reboot in 10 seconds. Press Ctrl+C to cancel.[/dim]")
+                    ui.console.print()
+                else:
+                    print("\n  ⚡ A reboot is recommended. The system will reboot in 10 seconds. Press Ctrl+C to cancel.")
+                    print()
+
+                if ui.countdown_bar(10, scale_fast=False):
+                    subprocess.run(["reboot"])
+                else:
+                    ui.info("Reboot cancelled — you can reboot manually later.")
         else:
-            results.append((label, "✗ Failed"))
-            ui.error(f"Step '{label}' failed even after auto-repair — aborting.")
-            break
+            _preserve_build_dir = True
+            ui.fox("sad")
+            ui.warn("Installation could not be completed even after auto-repair.")
+            if os.path.isdir(CLONE_DIR):
+                ui.info(f"Preserved build directory for debugging: {CLONE_DIR}")
+            ui.info("Please check the error output above and report an issue at:")
+            ui.info("  https://github.com/cid-moosa/KALI-FOX/issues")
 
-    # ── Screen 3: Completion & Summary Screen ──
-    any_failed = any("Failed" in s for _, s in results)
-    any_repaired = any("Repair" in s for _, s in results)
-
-    time.sleep(0.5)
-    if RICH_AVAILABLE and IS_TTY and not any_failed:
-        Console().clear()
-    ui.wipe_transition("🏁 FINAL INSTALLATION SUMMARY")
-
-    if RICH_AVAILABLE and IS_TTY and not any_failed:
-        Console().print(Rule("[bold bright_cyan]🏁 Phase 3: Final Installation Summary[/bold bright_cyan]", style="bright_magenta"))
-        Console().print()
-
-    ui.summary(results)
-
-    if not any_failed:
-        if any_repaired:
-            ui.success_burst("INSTALLATION COMPLETE — AUTO-REPAIRED!")
-        else:
-            ui.success_burst("INSTALLATION COMPLETE — ZERO ERRORS!")
-
-        ui.fox("happy")
-        ui.pulse_text("Your RTL8188EUS driver is now installed and ready! 🦊")
-
-        cleanup_post_installation()
-        cleanup_installer_dir()
-        print_wifite_diagnostic_guide()
-
-        # Auto-reboot countdown with animated bar
-        ui.wipe_transition("⚡ REBOOT COUNTDOWN")
-        if RICH_AVAILABLE and IS_TTY:
-            console = Console()
-            console.print()
-            console.print("  [bold bright_yellow]⚡ A reboot is recommended to load the new driver.[/bold bright_yellow]")
-            console.print("  [dim]The system will reboot in 10 seconds. Press Ctrl+C to cancel.[/dim]")
-            console.print()
-        else:
-            print("\n  ⚡ A reboot is recommended. Press Ctrl+C to cancel.")
-            print()
-
-        try:
-            ui.countdown_bar(10)
-            subprocess.run(["reboot"])
-        except KeyboardInterrupt:
-            ui.info("Reboot cancelled — you can reboot manually later.")
-    else:
-        ui.fox("sad")
-        ui.warn("Installation could not be completed even after auto-repair.")
-        ui.info("Please check the error output above and report an issue at:")
-        ui.info("  https://github.com/cid-moosa/KALI-FOX/issues")
-
-    sys.exit(0 if not any_failed else 1)
+        sys.exit(0 if not any_failed else 1)
+    except KeyboardInterrupt:
+        _preserve_build_dir = True
+        ui.warn("Interrupted by user")
+        if os.path.isdir(CLONE_DIR):
+            ui.info(f"Preserved build directory for debugging: {CLONE_DIR}")
+        sys.exit(130)
 
 
 if __name__ == "__main__":
+    _bootstrap_rich()
     if not RICH_AVAILABLE:
-        print(
-            "\n[WARN] The 'rich' library could not be auto-installed.\n"
-            "       The installer will work fine with plain text output,\n"
-            "       but for the best experience you can install it manually:\n\n"
-            "         apt install python3-rich\n"
-            "       or\n"
-            "         pip install rich\n"
-        )
+        if PREVIEW_MODE:
+            print(
+                "\n[INFO] Running preview in plain-text mode ('rich' is not installed).\n"
+                "       Install 'rich' (apt install python3-rich or pip install rich)\n"
+                "       for full animated TUI preview.\n"
+            )
+        else:
+            print(
+                "\n[WARN] The 'rich' library could not be auto-installed.\n"
+                "       The installer will work fine with plain text output,\n"
+                "       but for the best experience you can install it manually:\n\n"
+                "         apt install python3-rich\n"
+                "       or\n"
+                "         pip install rich\n"
+            )
     main()
