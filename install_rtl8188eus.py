@@ -1471,6 +1471,37 @@ def _try_usb_driver_bind(supported_ids: list[str]) -> bool:
     return bound_any
 
 
+def _find_duplicate_legacy_dkms_versions(dkms_stdout: str) -> list[str]:
+    """Return legacy '8188eu/<ver>' versions when Kali's 'realtek-rtl8188eus' is also registered."""
+    lines = (dkms_stdout or "").splitlines()
+    has_kali_pkg = any(re.match(r"^\s*realtek-rtl8188eus/", ln) for ln in lines)
+    if not has_kali_pkg:
+        return []
+    versions: list[str] = []
+    for ln in lines:
+        m = re.match(r"^\s*8188eu/([^,:\s]+)", ln)
+        if m and m.group(1) not in versions:
+            versions.append(m.group(1))
+    return versions
+
+
+def _cleanup_stale_dkms_8188eu() -> list[str]:
+    """Remove duplicate legacy 8188eu/<ver> DKMS entries when Kali's package is installed."""
+    if not shutil.which("dkms"):
+        return []
+    dkms_out = run_cmd(["dkms", "status"]).stdout or ""
+    stale_versions = _find_duplicate_legacy_dkms_versions(dkms_out)
+    removed: list[str] = []
+    for ver in stale_versions:
+        r = run_cmd(["dkms", "remove", "-m", "8188eu", "-v", ver, "--all"])
+        if r.returncode == 0:
+            ui.repair(f"Removed conflicting duplicate DKMS entry: 8188eu/{ver}")
+            removed.append(ver)
+        else:
+            ui.warn(f"Could not remove duplicate DKMS entry 8188eu/{ver} — run: sudo dkms remove -m 8188eu -v {ver} --all")
+    return removed
+
+
 def _print_adapter_diagnostics() -> None:
     """Print actionable diagnostics for lsusb-connected adapters with missing wlan*."""
     kernel = get_kernel_release()
@@ -1485,10 +1516,12 @@ def _print_adapter_diagnostics() -> None:
     sb_on = _is_secure_boot_enabled()
     headers_ok = os.path.isdir(f"/usr/src/linux-headers-{kernel}") or os.path.isdir(f"/lib/modules/{kernel}/build")
     dmesg_lines = _collect_dmesg_wifi_lines(6)
+    dkms_out = (run_cmd(["dkms", "status"]).stdout or "").strip() if shutil.which("dkms") else ""
+    stale_dkms = _find_duplicate_legacy_dkms_versions(dkms_out)
 
     lines = [
         f"Running kernel:        {kernel}",
-        f"Kernel headers/build:  {'present' if headers_ok else 'MISSING (run: sudo apt full-upgrade && sudo reboot)'}",
+        f"Kernel headers/build:  {'present' if headers_ok else 'MISSING (needs apt upgrade + reboot)'}",
         f"Wireless interfaces:   {', '.join(ifaces) if ifaces else 'NONE'}",
         f"8188eu.ko files:       {', '.join(ko_files) if ko_files else 'NONE'}",
         f"8188eu loaded:         {'yes' if loaded_8188 else 'NO'}",
@@ -1503,11 +1536,16 @@ def _print_adapter_diagnostics() -> None:
             tag = "OK" if kind == "supported" else ("WRONG CHIPSET" if kind == "other_known" else "CHECK ID")
             lines.append(f"  • {vid_pid} [{tag}] — {desc}")
     else:
-        lines.append("USB Wi-Fi adapters:    NONE detected via lsusb (check USB port / VM passthrough)")
+        lines.append("USB Wi-Fi adapters:    NONE (0bda/2357 not seen in lsusb)")
 
     if shutil.which("dkms"):
-        dkms_out = (run_cmd(["dkms", "status"]).stdout or "").strip()
-        lines.append(f"DKMS status:           {dkms_out or 'empty'}")
+        if dkms_out:
+            dkms_lines = [ln.strip() for ln in dkms_out.splitlines() if ln.strip()]
+            lines.append(f"DKMS status:           {dkms_lines[0]}")
+            for dl in dkms_lines[1:]:
+                lines.append(f"                       {dl}")
+        else:
+            lines.append("DKMS status:           empty")
 
     if dmesg_lines:
         lines.append("Recent dmesg matches:")
@@ -1525,6 +1563,10 @@ def _print_adapter_diagnostics() -> None:
         ui.panel("\n".join(lines), title="Adapter & Driver Diagnostics")
 
     # Targeted fix advice
+    if stale_dkms:
+        for ver in stale_dkms:
+            ui.warn(f"Duplicate legacy DKMS entry conflicts with realtek-rtl8188eus: 8188eu/{ver}")
+            ui.info(f"Remove it with: sudo dkms remove -m 8188eu -v {ver} --all")
     if bl_8188:
         ui.warn(f"Your custom driver '8188eu' is blocked by: {', '.join(bl_8188)}")
         ui.info("Remove or comment out the 'blacklist 8188eu' / 'install 8188eu' line, then run: sudo modprobe 8188eu")
@@ -1538,13 +1580,13 @@ def _print_adapter_diagnostics() -> None:
             ui.warn(f"Detected {vid_pid} ({desc}) — this ID is not in the standard RTL8188EUS list (2357:010c / 0bda:8179 / 0bda:0179).")
     if not headers_ok:
         ui.warn("Matching kernel headers are missing — driver cannot compile for this kernel.")
-        ui.info("Run: sudo apt update && sudo apt full-upgrade -y && sudo reboot — then re-run KALI-FOX.")
+        ui.info("Run: sudo apt update && sudo apt install -y linux-headers-amd64 && sudo apt full-upgrade -y && sudo reboot")
     if not ko_files:
         ui.info("No compiled 8188eu.ko found. Re-run: sudo python3 install_rtl8188eus.py --force-install")
     elif not loaded_8188 and not bl_8188 and not sb_on:
         ui.info("Module file exists but is not loaded. Run: sudo depmod -a && sudo modprobe 8188eu")
     if not adapters:
-        ui.info("If using VMware/VirtualBox, attach the TL-WN722N to the Kali VM (Removable Devices -> Connect).")
+        ui.info("Run raw 'lsusb' to confirm the adapter is visible; in VMware/VirtualBox, attach it to the Kali VM (Removable Devices -> Connect).")
     elif not ifaces and loaded_8188:
         ui.info("8188eu is loaded, yet no wlan* interface appeared — try unplugging/replugging the USB adapter or rebooting.")
 
@@ -1637,9 +1679,13 @@ def step_install_dependencies() -> str:
                 ui.error("Critical packages missing — cannot continue")
                 return "failed"
             if f"linux-headers-{kernel}" in failed_pkgs and not os.path.isdir(f"/lib/modules/{kernel}/build"):
+                arch = platform.machine().lower()
+                meta_pkg = "linux-headers-amd64" if arch in ("x86_64", "amd64") else ("linux-headers-arm64" if arch in ("aarch64", "arm64") else "")
+                if meta_pkg:
+                    run_cmd(["apt-get", "install", "-y", "-qq", meta_pkg])
                 ui.warn(
-                    f"linux-headers-{kernel} could not be installed — your running kernel may be outdated. "
-                    "Run 'sudo apt full-upgrade && sudo reboot' if compilation fails."
+                    f"linux-headers-{kernel} could not be installed — Kali rolling may have moved past {kernel}. "
+                    "If compilation fails, run: sudo apt full-upgrade -y && sudo reboot, then re-run KALI-FOX."
                 )
             ui.repair(f"Installed {len(packages) - len(failed_pkgs)}/{len(packages)} packages")
             return "repaired"
@@ -1943,6 +1989,7 @@ def step_compile(*, emit_phase: bool = True) -> str:
             ui.success(f"Valid 8188eu module already installed for kernel {kernel}: {existing_ko[0]}")
             run_cmd(["depmod", "-a"])
             return "success"
+        _cleanup_stale_dkms_8188eu()
         dkms_check = run_cmd(["dkms", "status"])
         if any(_dkms_line_matches(ln) for ln in (dkms_check.stdout or "").splitlines()):
             ui.info(f"Strategy 0: Building registered DKMS module for kernel {kernel}")
