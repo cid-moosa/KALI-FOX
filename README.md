@@ -1,5 +1,7 @@
 # 🦊 KALI-FOX
 
+> **Origin:** Built as the dedicated **Kali Linux** version of [**PIPY-FOX**](https://github.com/cid-moosa/PIPY-FOX) (the original Parrot OS release).
+
 **KALI-FOX** is a single-file Python 3 CLI automation script built for **Kali Linux** (Recommended OS: **Kali Linux**).  
 It automates installing drivers for **TP-Link USB Wi-Fi adapters (V2 / V3 / V4)** (Realtek RTL8188EUS chipset).
 
